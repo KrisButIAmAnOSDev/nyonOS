@@ -125,21 +125,19 @@ static void fat_selftest(void) {
     }
     kprintf(PRINT_SERIAL, "  root entries listed: %u\n", n);
 
-    bool have_test_txt = false, have_sub = false, have_bin = false;
+    bool have_test = false, have_bin = false;
     for (uint32_t i = 0; i < n; i++) {
         if (!fs_iterate(&root, i, &e)) continue;
-        if (fs_name_eq(e.name, "TEST.TXT")) have_test_txt = true;
-        if (fs_name_eq(e.name, "SUB")) have_sub = true;
+        if (fs_name_eq(e.name, "test")) have_test = true;
         if (fs_name_eq(e.name, "BIN")) have_bin = true;
     }
-    bool fixtures = have_test_txt && have_sub && have_bin;
+    bool fixtures = have_test && have_bin;
     kprintf(PRINT_SERIAL, "  test fixtures present: ");
     kprintchar(fixtures ? 'Y' : 'N', PRINT_SERIAL);
-    kprintf(PRINT_SERIAL, "  (TEST.TXT %u SUB %u BIN %u)\n",
-            have_test_txt, have_sub, have_bin);
+    kprintf(PRINT_SERIAL, "  (test %u BIN %u)\n", have_test, have_bin);
 
     fs_node_t file;
-    bool got = fs_lookup("/TEST.TXT", &file);
+    bool got = fs_lookup("/test/TEST.TXT", &file);
     kprintf(PRINT_SERIAL, "  lookup /TEST.TXT: ");
     kprintchar(got ? 'Y' : 'N', PRINT_SERIAL);
     kprintchar('\n', PRINT_SERIAL);
@@ -194,7 +192,7 @@ static void fat_selftest(void) {
     kprintchar('\n', PRINT_SERIAL);
 
     fs_node_t sub;
-    bool got_sub = fs_lookup("/SUB", &sub) && sub.is_dir;
+    bool got_sub = fs_lookup("/test/SUB", &sub) && sub.is_dir;
     uint32_t sub_count = 0;
     fs_node_t it;
     while (got_sub && fs_iterate(&sub, sub_count, &it)) {
@@ -206,7 +204,7 @@ static void fat_selftest(void) {
     kprintf(PRINT_SERIAL, "  entries (dot skipped): %u\n", sub_count);
 
     fs_node_t inner;
-    bool got_inner = fs_lookup("/SUB/INNER.TXT", &inner);
+    bool got_inner = fs_lookup("/test/SUB/INNER.TXT", &inner);
     uint32_t inner_read = got_inner ? fs_node_read_all(&inner, buf, sizeof(buf)) : 0;
     bool inner_ok = got_inner && inner_read == sizeof(inner_expect) - 1;
     for (uint32_t i = 0; inner_ok && i < inner_read; i++) {
@@ -221,7 +219,7 @@ static void fat_selftest(void) {
         kprintf(PRINT_SERIAL, "  contents: %s\n", buf);
     }
 
-    bool bad_path = !fs_lookup("/SUB/NOPE.TXT", &it) && !fs_lookup("/TESTTX.TXT", &it);
+    bool bad_path = !fs_lookup("/test/SUB/NOPE.TXT", &it) && !fs_lookup("/TESTTX.TXT", &it);
     bool dir_read_refused = !fs_node_read(&sub, 0, buf, 16);
     kprintf(PRINT_SERIAL, "  bad paths refused: ");
     kprintchar(bad_path ? 'Y' : 'N', PRINT_SERIAL);
@@ -233,7 +231,7 @@ static void fat_selftest(void) {
     char lfn_path[FS_MAX_NAME + 2];
     snprintf(lfn_path, sizeof lfn_path, "/%s", lfn_name);
     fs_node_t lfn_node;
-    int lfn_create = fs_create(lfn_path, &lfn_node);
+    int lfn_create = fs_create(lfn_path, &lfn_node, 0644, 0, 0);
     const char *lfn_payload = "long name payload";
     int lfn_write = (lfn_create == 0)
         ? fs_node_write(&lfn_node, 0, lfn_payload, (uint32_t)strlen(lfn_payload))
@@ -273,33 +271,33 @@ static void ext2_selftest(void) {
 
         bool e2_file = false;
         uint32_t n = 0;
-        if (fs_lookup("/hello.txt", &node)) {
+        if (fs_lookup("/test/hello.txt", &node)) {
             n = fs_node_read_all(&node, e2buf, sizeof e2buf);
             e2_file = n == 28 && memcmp(e2buf, "hello from ext2\nsecond line\n", 28) == 0;
         }
 
         bool e2_nested = false;
-        if (fs_lookup("/docs/nested.txt", &node)) {
+        if (fs_lookup("/test/docs/nested.txt", &node)) {
             n = fs_node_read_all(&node, e2buf, sizeof e2buf);
             e2_nested = n == 20 && memcmp(e2buf, "nested file content\n", 20) == 0;
         }
 
         bool e2_big = false;
-        if (fs_lookup("/big.bin", &node)) {
+        if (fs_lookup("/test/big.bin", &node)) {
             n = fs_node_read_all(&node, e2buf, sizeof e2buf);
             e2_big = n == sizeof e2buf;
         }
 
         char link[64];
         bool e2_link = false;
-        if (fs_lookup("/link.txt", &node)) {
-            e2_link = fs_readlink("/link.txt", link, sizeof link) >= 0;
+        if (fs_lookup("/test/link.txt", &node)) {
+            e2_link = fs_readlink("/test/link.txt", link, sizeof link) >= 0;
             if (e2_link) e2_link = strcmp(link, "hello.txt") == 0;
         }
 
         bool e2_ro = false;
         bool e2_grow = false;
-        if (fs_lookup("/hello.txt", &node)) {
+        if (fs_lookup("/test/hello.txt", &node)) {
             const char *msg = "written by nyonOS\n";
             uint32_t mlen = (uint32_t)strlen(msg);
             int w = fs_node_write(&node, 0, msg, mlen);
@@ -316,7 +314,7 @@ static void ext2_selftest(void) {
         bool e2_dir_ok = false;
         {
             fs_node_t n2;
-            bool c = fs_create("/NEW.TXT", &n2) == 0;
+            bool c = fs_create("/NEW.TXT", &n2, 0644, 0, 0) == 0;
             bool w = false;
             if (c) {
                 const char *msg = "brand new file\n";
@@ -346,7 +344,7 @@ static void ext2_selftest(void) {
         }
 
         bool e2_chmod_ok = false;
-        if (fs_lookup("/hello.txt", &node))
+        if (fs_lookup("/test/hello.txt", &node))
             e2_chmod_ok = fs_node_chattr(&node, 0600) == 0;
 
         kprintf(PRINT_SERIAL, "  ext2 root: %s, entries: %u\n", e2_root ? "Y" : "N", e2_entries);
@@ -1146,38 +1144,30 @@ void exectest_run(void) {
 
 void shell_run(void) {
     fs_node_t node;
-    if (!fs_lookup("/BIN/BASH", &node) && !fs_lookup("/BIN/bash", &node)) {
-        kprintf(PRINT_SERIAL, "SHELL: /BIN/bash not present\n");
+    if (!fs_lookup("/BIN/init", &node)) {
+        kprintf(PRINT_SERIAL, "INIT: /BIN/init not present\n");
         return;
     }
 
-    static const char *args[] = { "bash", NULL };
+    static const char *args[] = { "init", NULL };
     struct elf_image img;
     const char *err = NULL;
     if (elf_load_argv(&node, &img, &err, args, 1)) {
-        kprintf(PRINT_SERIAL, "SHELL: load refused: %s\n", err ? err : "?");
+        kprintf(PRINT_SERIAL, "INIT: load refused: %s\n", err ? err : "?");
         return;
     }
 
-    struct task *t = task_spawn_vmspace("bash", img.vs, img.entry, img.stack_top);
+    struct task *t = task_spawn_vmspace("init", img.vs, img.entry, img.stack_top);
     elf_destroy(&img);
     if (!t) {
-        kprintf(PRINT_SERIAL, "SHELL: spawn failed\n");
+        kprintf(PRINT_SERIAL, "INIT: spawn failed\n");
         return;
     }
 
-    keyboard_set_owner(t->pid);
-    kprintf(PRINT_SERIAL, "SHELL: bash started as pid %u, type to run it\n", t->pid);
+    kprintf(PRINT_SERIAL, "INIT: pid %u started\n", t->pid);
 
-
-    uint32_t pid = t->pid;
     uint32_t smp_ticks = 0;
     for (;;) {
-        if (!task_find_pid(pid)) {
-            keyboard_set_owner(0);
-            kprintf(PRINT_SERIAL, "SHELL: bash exited\n");
-            return;
-        }
         if (++smp_ticks % 1225 == 0) {
             for (uint32_t i = 0; i < cpu_count(); i++)
                 kprintf(PRINT_SERIAL, "SMP: cpu%u resched %llu switches %llu\n", i,
@@ -1215,37 +1205,6 @@ void mandel_run(void) {
     task_reap_now();
 
     kprintf(PRINT_SERIAL, "MAND: program exited: ");
-    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
-    kprintchar('\n', PRINT_SERIAL);
-}
-
-void featuretest_run(void) {
-    fs_node_t node;
-    if (!fs_lookup("/BIN/FEATEST", &node) && !fs_lookup("/BIN/featest", &node)) {
-        kprintf(PRINT_SERIAL, "FEAT: /BIN/featuretest not found\n");
-        return;
-    }
-
-    struct elf_image img;
-    const char *err = NULL;
-    if (elf_load(&node, &img, &err)) {
-        kprintf(PRINT_SERIAL, "FEAT: load refused: %s\n", err ? err : "?");
-        return;
-    }
-
-    struct task *t = task_spawn_vmspace("feat", img.vs, img.entry, img.stack_top);
-    elf_destroy(&img);
-    if (!t) {
-        kprintf(PRINT_SERIAL, "FEAT: spawn failed\n");
-        return;
-    }
-
-    uint32_t pid = t->pid;
-    for (int i = 0; i < 6000 && task_find_pid(pid); i++) pit_sleep(5);
-    bool alive = task_find_pid(pid) != NULL;
-    task_reap_now();
-
-    kprintf(PRINT_SERIAL, "FEAT: program exited: ");
     kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
     kprintchar('\n', PRINT_SERIAL);
 }

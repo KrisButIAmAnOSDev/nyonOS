@@ -11,7 +11,8 @@
 
 static void keyboard_deliver(char c);
 
-static char keyboard_buffer[256];
+#define KEYBOARD_BUFFER_SIZE 1024
+static char keyboard_buffer[KEYBOARD_BUFFER_SIZE];
 static size_t buffer_head = 0;
 static size_t buffer_tail = 0;
 static bool shift_pressed = false;
@@ -103,14 +104,14 @@ static bool keyboard_buffer_push(char c) {
         size_t head = __atomic_load_n(&buffer_head, __ATOMIC_ACQUIRE);
         size_t tail = __atomic_load_n(&buffer_tail, __ATOMIC_ACQUIRE);
         if (head == tail) return false;
-        size_t prev = (head + 255) % 256;
+        size_t prev = (head + KEYBOARD_BUFFER_SIZE - 1) % KEYBOARD_BUFFER_SIZE;
         if (keyboard_buffer[prev] == '\n') return false;
         __atomic_store_n(&buffer_head, prev, __ATOMIC_RELEASE);
         return true;
     }
     size_t head = __atomic_load_n(&buffer_head, __ATOMIC_RELAXED);
     size_t tail = __atomic_load_n(&buffer_tail, __ATOMIC_ACQUIRE);
-    size_t next = (head + 1) % 256;
+    size_t next = (head + 1) % KEYBOARD_BUFFER_SIZE;
     if (next == tail) return false;
     keyboard_buffer[head] = c;
     __atomic_store_n(&buffer_head, next, __ATOMIC_RELEASE);
@@ -127,7 +128,7 @@ bool keyboard_has_input(void) {
 
 bool keyboard_has_char(char c) {
     if (!c) return false;
-    for (size_t i = buffer_tail; i != buffer_head; i = (i + 1) % 256)
+    for (size_t i = buffer_tail; i != buffer_head; i = (i + 1) % KEYBOARD_BUFFER_SIZE)
         if (keyboard_buffer[i] == c) return true;
     return false;
 }
@@ -135,8 +136,8 @@ bool keyboard_has_char(char c) {
 bool keyboard_line_ready(void) {
     size_t head = __atomic_load_n(&buffer_head, __ATOMIC_ACQUIRE);
     size_t tail = __atomic_load_n(&buffer_tail, __ATOMIC_ACQUIRE);
-    if ((head + 1) % 256 == tail) return true;
-    for (size_t i = tail; i != head; i = (i + 1) % 256) {
+    if ((head + 1) % KEYBOARD_BUFFER_SIZE == tail) return true;
+    for (size_t i = tail; i != head; i = (i + 1) % KEYBOARD_BUFFER_SIZE) {
         if (keyboard_buffer[i] == '\n') return true;
     }
     return false;
@@ -147,7 +148,7 @@ static bool keyboard_buffer_pop(char *c) {
     size_t tail = __atomic_load_n(&buffer_tail, __ATOMIC_RELAXED);
     if (head == tail) return false;
     *c = keyboard_buffer[tail];
-    __atomic_store_n(&buffer_tail, (tail + 1) % 256, __ATOMIC_RELEASE);
+    __atomic_store_n(&buffer_tail, (tail + 1) % KEYBOARD_BUFFER_SIZE, __ATOMIC_RELEASE);
     return true;
 }
 
@@ -233,12 +234,19 @@ void keyboard_handler(struct isr_frame *frame) {
         uint16_t code = 0;
         if (input_e0) {
             input_e0 = false;
+            static const char seq[4][4] = { "\033[A", "\033[B", "\033[D", "\033[C" };
+            int idx = -1;
             switch (base) {
-                case 0x48: code = 103; break;
-                case 0x50: code = 108; break;
-                case 0x4B: code = 105; break;
-                case 0x4D: code = 106; break;
+                case 0x48: code = 103; idx = 0; break;
+                case 0x50: code = 108; idx = 1; break;
+                case 0x4B: code = 105; idx = 2; break;
+                case 0x4D: code = 106; idx = 3; break;
                 default: break;
+            }
+            if (down && idx >= 0 && !tty_canonical()) {
+                for (int k = 0; k < 3; k++) keyboard_deliver(seq[idx][k]);
+                task_wake_chan(&tty_wait_chan);
+                poll_notify();
             }
         } else {
             code = base;

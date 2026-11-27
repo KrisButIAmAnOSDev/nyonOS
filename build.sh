@@ -23,7 +23,7 @@ EXT2_MB=${EXT2_MB:-512}
 EXT2_STAGE=build/ext2-stage
 
 rm -rf "$EXT2_STAGE" build/ext2.img
-mkdir -p "$EXT2_STAGE/BIN" "$EXT2_STAGE/usr/share/terminfo" "$EXT2_STAGE/usr/lib" "$EXT2_STAGE/lib" "$EXT2_STAGE/SUB" "$EXT2_STAGE/docs" "$EXT2_STAGE/empty" "$EXT2_STAGE/etc"
+mkdir -p "$EXT2_STAGE/BIN" "$EXT2_STAGE/usr/share/terminfo" "$EXT2_STAGE/usr/lib" "$EXT2_STAGE/lib" "$EXT2_STAGE/SHM" "$EXT2_STAGE/test/SUB" "$EXT2_STAGE/test/docs" "$EXT2_STAGE/test/empty" "$EXT2_STAGE/etc" "$EXT2_STAGE/root"
 
 MLIBC_LIBDIR=${NYONOS_MLIBC_LIBDIR:-/home/quan/kawkaw/nyonos-toolchain/sysroot/usr/local/lib}
 if [ -f "$MLIBC_LIBDIR/ld.so" ] && [ -f "$MLIBC_LIBDIR/libc.so" ]; then
@@ -56,22 +56,29 @@ EOF
 printf 'nyon\n' > "$EXT2_STAGE/etc/hostname"
 
 cat > "$EXT2_STAGE/etc/passwd" <<'EOF'
-root:x:0:0:root:/root:/bin/bash
-nyon:x:1000:1000:nyon:/:/bin/bash
+root:x:0:0:root:/root:/BIN/bash
+nyon:x:1000:1000:nyon:/:/BIN/bash
+testuser:x:1001:1001:testuser:/:/BIN/bash
 EOF
 
 printf 'nyonos\n' > "$EXT2_STAGE/etc/machine-id"
 
-cp /tmp/nyonos-fs-test.txt "$EXT2_STAGE/TEST.TXT"
-cp /tmp/nyonos-fs-inner.txt "$EXT2_STAGE/SUB/INNER.TXT"
-printf 'hello from ext2\nsecond line\n' > "$EXT2_STAGE/hello.txt"
-printf '#!/BIN/BASH\necho SHELLSCRIPT: shebang works\necho SHELLSCRIPT: arg was $1\n' > "$EXT2_STAGE/TEST.SH"
-chmod +x "$EXT2_STAGE/TEST.SH"
-printf 'nested file content\n' > "$EXT2_STAGE/docs/nested.txt"
-printf 'deep\n' > "$EXT2_STAGE/docs/deep.txt"
-head -c 200000 /dev/urandom > "$EXT2_STAGE/big.bin"
-ln -s hello.txt "$EXT2_STAGE/link.txt"
-ln -s docs/nested.txt "$EXT2_STAGE/docs/dlink.txt"
+cat > "$EXT2_STAGE/etc/accounts" <<'EOF'
+root:root
+nyon:nyon123
+testuser:testpass
+EOF
+
+cp /tmp/nyonos-fs-test.txt "$EXT2_STAGE/test/TEST.TXT"
+cp /tmp/nyonos-fs-inner.txt "$EXT2_STAGE/test/SUB/INNER.TXT"
+printf 'hello from ext2\nsecond line\n' > "$EXT2_STAGE/test/hello.txt"
+printf '#!/BIN/BASH\necho SHELLSCRIPT: shebang works\necho SHELLSCRIPT: arg was $1\n' > "$EXT2_STAGE/test/TEST.SH"
+chmod +x "$EXT2_STAGE/test/TEST.SH"
+printf 'nested file content\n' > "$EXT2_STAGE/test/docs/nested.txt"
+printf 'deep\n' > "$EXT2_STAGE/test/docs/deep.txt"
+head -c 200000 /dev/urandom > "$EXT2_STAGE/test/big.bin"
+ln -s hello.txt "$EXT2_STAGE/test/link.txt"
+ln -s docs/nested.txt "$EXT2_STAGE/test/docs/dlink.txt"
 
 make -C src/user >/dev/null
 
@@ -84,6 +91,33 @@ if [ -f src/user/bin/asynctest ]; then
 fi
 if [ -f src/user/bin/mmaptest ]; then
     PROGRAMS="$PROGRAMS mmaptest"
+fi
+if [ -f src/user/bin/who ]; then
+    PROGRAMS="$PROGRAMS who"
+fi
+if [ -f src/user/bin/dsotest ]; then
+    PROGRAMS="$PROGRAMS dsotest"
+fi
+if [ -f src/user/bin/shmtest ]; then
+    PROGRAMS="$PROGRAMS shmtest"
+fi
+if [ -f src/user/bin/nstest ]; then
+    PROGRAMS="$PROGRAMS nstest"
+fi
+if [ -f src/user/bin/tlstest2 ]; then
+    PROGRAMS="$PROGRAMS tlstest2"
+fi
+if [ -f src/user/bin/demandtest ]; then
+    PROGRAMS="$PROGRAMS demandtest"
+fi
+if [ -f src/user/bin/init ]; then
+    PROGRAMS="$PROGRAMS init"
+fi
+if [ -f src/user/bin/login ]; then
+    PROGRAMS="$PROGRAMS login"
+fi
+if [ -f src/user/bin/permtest ]; then
+    PROGRAMS="$PROGRAMS permtest"
 fi
 if [ -f src/user/bin/dltest ]; then
     PROGRAMS="$PROGRAMS dltest"
@@ -110,10 +144,6 @@ fi
 
 if [ -f src/user/bin/mandel ]; then
     PROGRAMS="$PROGRAMS mandel"
-fi
-
-if [ -f src/user/bin/featest ]; then
-    PROGRAMS="$PROGRAMS featest"
 fi
 
 if [ -f src/user/bin/tlstest ]; then
@@ -150,7 +180,7 @@ fi
 
 if [ -n "$BB_BIN" ] && [ -f "$BB_BIN" ]; then
     cp "$BB_BIN" "$EXT2_STAGE/BIN/busybox"
-    BB_APPLETS="basename cat cksum clear cmp comm cp cut date dd diff dirname du echo env expand expr false find grep head hexdump hostname id install kill ln ls md5sum mkdir mktemp more mv nl od printf printenv ps pwd readlink rev rm rmdir sed seq sha256sum shred sleep sort split stat strings sync tac tail tee test timeout touch tr true uname unexpand uniq wc which xargs yes"
+    BB_APPLETS="basename cat whoami cksum clear cmp comm cp cut date dd diff dirname du echo env expand expr false find grep head hexdump hostname id install kill ln ls md5sum mkdir mktemp more mv nl od printf printenv ps pwd readlink rev rm rmdir sed seq sha256sum shred sleep sort split stat sync tac tail tee test timeout touch tr true uname unexpand uniq wc which xargs yes"
     for applet in $BB_APPLETS; do
         ln -sf busybox "$EXT2_STAGE/BIN/$applet"
     done
@@ -179,6 +209,132 @@ if [ -n "$FASTFETCH_BIN" ] && [ -f "$FASTFETCH_BIN" ]; then
     cp "$FASTFETCH_BIN" "$EXT2_STAGE/BIN/fastfetch"
 else
     echo "fastfetch: no binary found, /BIN/FASTFETCH will be missing" >&2
+fi
+
+if [ -f tools/lua.bin ]; then
+    cp tools/lua.bin "$EXT2_STAGE/BIN/lua"
+fi
+
+if [ -d build/binutils-native ]; then
+    for tool in as ld objdump readelf nm ar strip objcopy size strings ranlib addr2line; do
+        if [ -f "build/binutils-native/$tool" ]; then
+            cp "build/binutils-native/$tool" "$EXT2_STAGE/BIN/$tool"
+        fi
+    done
+    cat > "$EXT2_STAGE/test/test.s" <<'ASEOF'
+.text
+.globl _start
+_start:
+    mov $16, %rax
+    mov $42, %rdi
+    syscall
+ASEOF
+    cat > "$EXT2_STAGE/test/host.c" <<'CEOF'
+extern int add(int a, int b);
+int main(void) { return add(40, 2); }
+CEOF
+    cat > "$EXT2_STAGE/test/host.s" <<'ASEOF'
+.text
+.globl _start
+.globl add
+_start:
+    call main
+    mov %rax, %rdi
+    mov $16, %rax
+    syscall
+add:
+    mov %edi, %eax
+    add %esi, %eax
+    ret
+ASEOF
+    cat > "$EXT2_STAGE/test/showcase.sh" <<'SHEOF'
+echo "=== WHO shared memory ==="
+who
+echo "=== LUA ==="
+lua -e 'print("LUA", 6*7)'
+echo "=== TCC dynamic ==="
+tcc -o /BIN/show1 /test/tcctest.c && /BIN/show1
+echo "=== TCC BINUTILS selfhost ==="
+tcc -c /test/host.c -o /test/host.o
+as -o /test/host2.o /test/host.s
+ar rcs /test/libhost.a /test/host2.o
+ld -o /BIN/show2 /test/host.o /test/libhost.a
+/BIN/show2
+echo SELFHOST_EXIT=$?
+echo "=== INSPECT ==="
+readelf -h /BIN/show2 | head -8
+nm /BIN/show2
+objdump -d /BIN/show2 | tail -6
+echo "=== DONE ==="
+SHEOF
+fi
+
+if [ -f tools/tcc.bin ]; then
+    cp tools/tcc.bin "$EXT2_STAGE/BIN/tcc"
+    mkdir -p "$EXT2_STAGE/usr/lib/tcc"
+    if [ -f /home/quan/kawkaw/tcc-bootstrap/libtcc1.a ]; then
+        cp /home/quan/kawkaw/tcc-bootstrap/libtcc1.a "$EXT2_STAGE/usr/lib/tcc/libtcc1.a"
+    fi
+    printf '#include <stdio.h>\nint main(void){printf("tcc + libc hello\\n");return 0;}\n' > "$EXT2_STAGE/test/hello_tcc.c"
+    cat > "$EXT2_STAGE/test/tcctest.c" <<'CEOF'
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <math.h>
+#include <time.h>
+static int cmp(const void *a, const void *b){return *(const int*)a-*(const int*)b;}
+int main(void){
+    char s[32]; strcpy(s,"hello"); strcat(s," world");
+    printf("str: %s len=%d cmp=%d\n",s,(int)strlen(s),strcmp(s,"hello world"));
+    memset(s,0,32); memcpy(s,"copied",6); printf("mem: %s\n",s);
+    int *p=malloc(4*sizeof(int)); p[0]=3;p[1]=1;p[2]=4;p[3]=2;
+    qsort(p,4,sizeof(int),cmp); printf("sort: %d%d%d%d\n",p[0],p[1],p[2],p[3]); free(p);
+    printf("math: %d %d %d\n",(int)sqrt(16.0),(int)abs(-7),(int)pow(2,10));
+    printf("time: %d\n",(int)(time(0)>0));
+    printf("sprintf: "); char b[32]; sprintf(b,"%d-%s",42,"ok"); printf("%s\n",b);
+    return 0;
+}
+CEOF
+    cat > "$EXT2_STAGE/test/tcctest2.c" <<'CEOF'
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <ctype.h>
+#include <math.h>
+static long fact(int n){return n<=1?1:n*fact(n-1);}
+static int add(int a,int b){return a+b;}
+static int mul(int a,int b){return a*b;}
+struct point{int x,y;};
+int main(void){
+    int a,b; sscanf("12 34","%d %d",&a,&b); printf("sscanf: %d %d\n",a,b);
+    char b2[32]; snprintf(b2,sizeof b2,"%s=%d","x",99); printf("snprintf: %s\n",b2);
+    printf("ctype: %d%d%d%d\n",isalpha('A'),isdigit('7'),toupper('a'),isspace(' '));
+    char *end; long v=strtol("123xyz",&end,10); printf("strtol: %ld %s\n",v,end);
+    printf("atoi: %d\n",atoi("-42"));
+    printf("fact: %ld\n",fact(10));
+    int (*ops[2])(int,int)={add,mul}; printf("fnptr: %d %d\n",ops[0](3,4),ops[1](3,4));
+    struct point p={3,4}; printf("struct: %d %d\n",p.x,p.y);
+    FILE *f=fopen("/test/tccout.txt","w"); if(f){fprintf(f,"file line %d\n",7);fclose(f);}
+    f=fopen("/test/tccout.txt","r"); if(f){char ln[64];fgets(ln,sizeof ln,f);printf("file: %s",ln);fclose(f);}
+    printf("float: %.2f\n",3.14159);
+    return 0;
+}
+CEOF
+    mkdir -p "$EXT2_STAGE/usr/include"
+    cp -r /home/quan/kawkaw/nyonos-toolchain/sysroot/usr/include/. "$EXT2_STAGE/usr/include/"
+    if [ -f build/tcc-compat/tccdefs.h ]; then
+        cp build/tcc-compat/tccdefs.h "$EXT2_STAGE/usr/include/tccdefs.h"
+    fi
+    for o in runmain.o bt-exe.o bt-log.o bcheck.o bcheck_run.o; do
+        [ -f "build/ports/tcc/$o" ] && cp "build/ports/tcc/$o" "$EXT2_STAGE/usr/lib/tcc/$o"
+    done
+    for o in crt1.o crti.o crtn.o; do
+        if [ -f "/home/quan/kawkaw/nyonos-toolchain/sysroot/usr/lib/$o" ]; then
+            cp "/home/quan/kawkaw/nyonos-toolchain/sysroot/usr/lib/$o" "$EXT2_STAGE/usr/lib/$o"
+        elif [ -f "/home/quan/kawkaw/nyonos-toolchain/toolchain16/lib/gcc/x86_64-nyonos/16.2.0/$o" ]; then
+            cp "/home/quan/kawkaw/nyonos-toolchain/toolchain16/lib/gcc/x86_64-nyonos/16.2.0/$o" "$EXT2_STAGE/usr/lib/$o"
+        fi
+    done
 fi
 
 TERMINFO_DIR=$NYONOS_TERMINFO

@@ -14,6 +14,11 @@ void lapic_unmask_ext_int(uint64_t lapic_virt_base) {
     lapic_write32(lapic_virt_base, LAPIC_LVT0_OFFSET, 0x00000700);
 }
 
+void lapic_mask_lint(uint64_t lapic_virt_base) {
+    lapic_write32(lapic_virt_base, LAPIC_LVT0_OFFSET, LAPIC_LVT_MASKED);
+    lapic_write32(lapic_virt_base, 0x360, LAPIC_LVT_MASKED);
+}
+
 void lapic_mask_all_lvt(uint64_t base) {
     lapic_write32(base, LAPIC_REG_LVT_TIMER, LAPIC_LVT_MASKED);
     lapic_write32(base, LAPIC_REG_LVT_THERMAL, LAPIC_LVT_MASKED);

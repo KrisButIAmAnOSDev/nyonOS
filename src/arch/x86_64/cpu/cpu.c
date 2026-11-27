@@ -56,7 +56,7 @@ static void percpu_slot_init(uint32_t id) {
 static void percpu_gs_install(uint32_t id) {
     struct percpu *s = &percpu_table[id];
     msr_write(MSR_GS_BASE, (uint64_t)s);
-    msr_write(MSR_KERNEL_GS_BASE, (uint64_t)s);
+    msr_write(MSR_KERNEL_GS_BASE, 0);
     s->clac_ok = cpu_has_smap() ? 1 : 0;
 }
 
@@ -295,7 +295,7 @@ struct percpu *cpu_self(void) {
     if (!gs_ready) return &percpu_table[0];
 
     uint32_t low, high;
-    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(MSR_KERNEL_GS_BASE));
+    __asm__ volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(MSR_GS_BASE));
     uint64_t base = ((uint64_t)high << 32) | low;
     if (!base) return &percpu_table[0];
     return (struct percpu *)base;

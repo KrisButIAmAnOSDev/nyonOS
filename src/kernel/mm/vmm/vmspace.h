@@ -26,6 +26,7 @@ struct vm_region {
     uint8_t maxprot;
     uint8_t backing;
     bool mapped;
+    bool demand;
 };
 
 struct vmspace {
@@ -53,6 +54,8 @@ bool vm_region_remove(struct vmspace *vs, vaddr_t start, vaddr_t end);
 bool vm_find_free(struct vmspace *vs, vaddr_t lo, vaddr_t hi, size_t bytes, vaddr_t *out);
 
 bool vm_map_anon(struct vmspace *vs, vaddr_t vaddr, size_t pages, uint8_t prot);
+bool vm_map_anon_demand(struct vmspace *vs, vaddr_t vaddr, size_t pages, uint8_t prot);
+bool vm_fault_demand(struct vmspace *vs, vaddr_t addr);
 bool vm_map_phys(struct vmspace *vs, vaddr_t vaddr, paddr_t phys, size_t pages, uint8_t prot);
 bool vm_map_anon_zeroed(struct vmspace *vs, vaddr_t vaddr, size_t pages, uint8_t prot, bool zero);
 bool vm_protect(struct vmspace *vs, vaddr_t addr, size_t pages, uint8_t prot);

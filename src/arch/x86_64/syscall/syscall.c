@@ -20,6 +20,7 @@
 #include "kernel/fd/epoll.h"
 #include "kernel/pipe/pipe.h"
 #include "kernel/fs/fs.h"
+#include "kernel/vfs/vfs.h"
 #include "kernel/mm/vmm/vmspace.h"
 #include "graphics/video/video.h"
 #include "arch/x86_64/pit/pit.h"
@@ -290,7 +291,6 @@ static bool exec_parse_shebang(const fs_node_t *node, char *interp, size_t imax,
 static int64_t sys_execve(uintptr_t path, uintptr_t uargv, uintptr_t uenvp) {
     struct task *t = task_current();
     struct isr_frame *frame = current_frame;
-
     if (!t || !in_user()) return SYS_EINVAL;
     if (!frame) return SYS_EFAULT;
 
@@ -318,6 +318,11 @@ static int64_t sys_execve(uintptr_t path, uintptr_t uargv, uintptr_t uenvp) {
             exec_free_vec(argv);
             exec_free_vec(envp);
             return SYS_ENOENT;
+        }
+        if (vfs_permission(&node, 1, t)) {
+            exec_free_vec(argv);
+            exec_free_vec(envp);
+            return SYS_EACCES;
         }
 
         char interp[EXEC_MAX_PATH], optarg[EXEC_MAX_PATH];
@@ -773,7 +778,7 @@ static int64_t sys_exit(int code) {
 }
 
 
-static int64_t sys_open(uintptr_t path, int flags) {
+static int64_t sys_open_impl(uintptr_t path, int flags, unsigned mode) {
     struct task *t = task_current();
     if (!t) return SYS_ENOSYS;
 
@@ -784,8 +789,16 @@ static int64_t sys_open(uintptr_t path, int flags) {
     int cp_err = copy_path_resolved(path, kpath, sizeof kpath);
     if (cp_err < 0) return cp_err;
 
-    int fd = fd_open(t, kpath, flags);
+    int fd = fd_open(t, kpath, flags, mode);
     return (uint64_t)(int64_t)fd;
+}
+
+static int64_t sys_open(uintptr_t path, int flags) {
+    return sys_open_impl(path, flags, 0666);
+}
+
+static int64_t sys_open3(uintptr_t path, int flags, unsigned mode) {
+    return sys_open_impl(path, flags, mode);
 }
 
 static int64_t sys_close(int fd) {
@@ -1021,7 +1034,7 @@ static int64_t sys_mmap_anon(uint64_t addr, uint64_t len, unsigned prot, unsigne
         preempt_enable();
         return SYS_ENOMEM;
     }
-    if (!vm_map_anon_zeroed(t->vs, base, pages, vprot, true)) {
+    if (!vm_map_anon_demand(t->vs, base, pages, vprot)) {
         vm_region_remove(t->vs, base, base + bytes);
         preempt_enable();
         return SYS_ENOMEM;
@@ -1064,7 +1077,7 @@ static int64_t sys_mmap(uint64_t len, unsigned prot, unsigned flags) {
         preempt_enable();
         return SYS_ENOMEM;
     }
-    if (!vm_map_anon_zeroed(t->vs, base, pages, vprot, true)) {
+    if (!vm_map_anon_demand(t->vs, base, pages, vprot)) {
         vm_region_remove(t->vs, base, base + bytes);
         preempt_enable();
         return SYS_ENOMEM;
@@ -1522,30 +1535,139 @@ static int64_t sys_getppid(void) {
     return (int64_t)(int32_t)t->parent_pid;
 }
 
-static int64_t sys_getid0(void) {
+static int64_t sys_getuid(void) {
     struct task *t = task_current();
-    if (!t) return SYS_ENOSYS;
-    return 0;
+    return t ? t->uid : SYS_ENOSYS;
+}
+static int64_t sys_geteuid(void) {
+    struct task *t = task_current();
+    return t ? t->euid : SYS_ENOSYS;
+}
+static int64_t sys_getgid(void) {
+    struct task *t = task_current();
+    return t ? t->gid : SYS_ENOSYS;
+}
+static int64_t sys_getegid(void) {
+    struct task *t = task_current();
+    return t ? t->egid : SYS_ENOSYS;
 }
 
-static int64_t sys_getuid(void) { return sys_getid0(); }
-static int64_t sys_geteuid(void) { return sys_getid0(); }
-static int64_t sys_getgid(void) { return sys_getid0(); }
-static int64_t sys_getegid(void) { return sys_getid0(); }
-
-static int64_t sys_getresid(uint64_t rp, uint64_t ep, uint64_t sp) {
-    uint32_t *r = (uint32_t *)rp, *e = (uint32_t *)ep, *s = (uint32_t *)sp;
+static int64_t sys_getresid(uint64_t rp, uint64_t ep, uint64_t sp,
+                            uint32_t r, uint32_t e, uint32_t s) {
     struct task *t = task_current();
     if (!t || !in_user()) return SYS_EINVAL;
-    uint32_t id = 0;
-    if (r && !copyout(r, &id, sizeof(id))) return SYS_EFAULT;
-    if (e && !copyout(e, &id, sizeof(id))) return SYS_EFAULT;
-    if (s && !copyout(s, &id, sizeof(id))) return SYS_EFAULT;
+    if (rp && !copyout((void *)rp, &r, sizeof(r))) return SYS_EFAULT;
+    if (ep && !copyout((void *)ep, &e, sizeof(e))) return SYS_EFAULT;
+    if (sp && !copyout((void *)sp, &s, sizeof(s))) return SYS_EFAULT;
+    return 0;
+}
+static int64_t sys_getresuid(uint64_t r, uint64_t e, uint64_t s) {
+    struct task *t = task_current();
+    return t ? sys_getresid(r, e, s, t->uid, t->euid, t->suid) : SYS_ENOSYS;
+}
+static int64_t sys_getresgid(uint64_t r, uint64_t e, uint64_t s) {
+    struct task *t = task_current();
+    return t ? sys_getresid(r, e, s, t->gid, t->egid, t->sgid) : SYS_ENOSYS;
+}
+
+#define CRED_NONE ((uint32_t)-1)
+
+static int64_t sys_setresid(uint64_t rp, uint64_t ep, uint64_t sp, bool is_gid) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (!rp && !ep && !sp) return SYS_EINVAL;
+
+    uint32_t nr = CRED_NONE, ne = CRED_NONE, ns = CRED_NONE;
+    if (rp && !copyin(&nr, (const void *)rp, sizeof(nr))) return SYS_EFAULT;
+    if (ep && !copyin(&ne, (const void *)ep, sizeof(ne))) return SYS_EFAULT;
+    if (sp && !copyin(&ns, (const void *)sp, sizeof(ns))) return SYS_EFAULT;
+
+    uint32_t r = is_gid ? t->gid : t->uid;
+    uint32_t e = is_gid ? t->egid : t->euid;
+    uint32_t s = is_gid ? t->sgid : t->suid;
+    bool root = (t->euid == 0);
+
+    if (!root) {
+        if (nr != CRED_NONE && nr != r && nr != e && nr != s) return SYS_EPERM;
+        if (ne != CRED_NONE && ne != r && ne != e && ne != s) return SYS_EPERM;
+        if (ns != CRED_NONE && ns != r && ns != e && ns != s) return SYS_EPERM;
+    }
+
+    if (nr != CRED_NONE) { if (is_gid) t->gid = nr; else t->uid = nr; }
+    if (ne != CRED_NONE) { if (is_gid) t->egid = ne; else t->euid = ne; }
+    if (ns != CRED_NONE) { if (is_gid) t->sgid = ns; else t->suid = ns; }
     return 0;
 }
 
-static int64_t sys_getresuid(uint64_t r, uint64_t e, uint64_t s) { return sys_getresid(r, e, s); }
-static int64_t sys_getresgid(uint64_t r, uint64_t e, uint64_t s) { return sys_getresid(r, e, s); }
+static int64_t sys_setuid(int uid) {
+    if (uid < 0) return SYS_EINVAL;
+    uint32_t u = (uint32_t)uid;
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    if (t->euid == 0) {
+        t->uid = t->euid = t->suid = u;
+        return 0;
+    }
+    if (u == t->uid || u == t->suid) { t->euid = u; return 0; }
+    return SYS_EPERM;
+}
+
+static int64_t sys_setgid(int gid) {
+    if (gid < 0) return SYS_EINVAL;
+    uint32_t g = (uint32_t)gid;
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    if (t->euid == 0) {
+        t->gid = t->egid = t->sgid = g;
+        return 0;
+    }
+    if (g == t->gid || g == t->sgid) { t->egid = g; return 0; }
+    return SYS_EPERM;
+}
+
+static int64_t sys_seteuid(int uid) {
+    if (uid < 0) return SYS_EINVAL;
+    uint32_t u = (uint32_t)uid;
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    if (t->euid == 0 || u == t->uid || u == t->euid || u == t->suid) {
+        t->euid = u; return 0;
+    }
+    return SYS_EPERM;
+}
+
+static int64_t sys_setegid(int gid) {
+    if (gid < 0) return SYS_EINVAL;
+    uint32_t g = (uint32_t)gid;
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    if (t->euid == 0 || g == t->gid || g == t->egid || g == t->sgid) {
+        t->egid = g; return 0;
+    }
+    return SYS_EPERM;
+}
+
+static int64_t sys_setresuid(uint64_t r, uint64_t e, uint64_t s) { return sys_setresid(r, e, s, false); }
+static int64_t sys_setresgid(uint64_t r, uint64_t e, uint64_t s) { return sys_setresid(r, e, s, true); }
+
+static int64_t sys_unshare_ns(void) {
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    struct mount_ns *old = t->mnt_ns ? t->mnt_ns : mount_ns_kernel();
+    struct mount_ns *n = mount_ns_clone(old);
+    if (!n) return SYS_ENOMEM;
+    t->mnt_ns = n;
+    if (old != mount_ns_kernel()) mount_ns_unref(old);
+    return 0;
+}
+
+static int64_t sys_umask(int mask) {
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    uint32_t old = t->umask;
+    if (mask >= 0) t->umask = (uint32_t)mask & 0777;
+    return old;
+}
 
 static char sys_hostname[64];
 

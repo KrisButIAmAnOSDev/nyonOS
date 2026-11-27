@@ -975,11 +975,11 @@ abi_rsp:
     .quad 0
 
 path_test:
-    .asciz "/TEST.TXT"
+    .asciz "/test/TEST.TXT"
 path_missing:
     .asciz "/NOPE.TXT"
 path_dir:
-    .asciz "/SUB"
+    .asciz "/test/SUB"
 want:
     .asciz "that my jarona"
 msg_ok:

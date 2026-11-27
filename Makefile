@@ -107,7 +107,7 @@ user:
 
 run:
 	$(MAKE) clean
-	$(MAKE) kernel
+	$(MAKE) kernel user $(ASM_ABI) $(PERCPU_OFF)
 	./build.sh
 	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img -drive format=raw,file=$(QEMU_EXT2) $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
 

@@ -37,6 +37,7 @@
 #define LAPIC_ICR_SIPI       0x00004600u
 
 void lapic_unmask_ext_int(uint64_t lapic_virt_base);
+void lapic_mask_lint(uint64_t lapic_virt_base);
 void lapic_mask_all_lvt(uint64_t base);
 void lapic_timer_set(uint64_t base, uint32_t count, uint32_t div_id);
 void lapic_write_lvt_timer(uint64_t base, uint32_t value);

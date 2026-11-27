@@ -34,6 +34,7 @@ struct task {
     size_t user_code_pages;
     struct page_table *pml4;
     struct vmspace *vs;
+    struct mount_ns *mnt_ns;
     uint64_t exit_code;
     uint64_t fs_base;
     bool in_use;
@@ -48,6 +49,13 @@ struct task {
     uint32_t parent_pid;
     uint32_t pgid;
     uint32_t sid;
+    uint32_t uid;
+    uint32_t euid;
+    uint32_t suid;
+    uint32_t gid;
+    uint32_t egid;
+    uint32_t sgid;
+    uint32_t umask;
     uint32_t pg_idx;
     uint32_t pg_next;
     uint32_t vfork_child;
@@ -73,6 +81,7 @@ struct task {
     bool sig_terminate;
 };
 
+void task_init_creds(struct task *t);
 void task_resume_asm(struct isr_frame *frame);
 void task_init(void);
 void task_register_idle(uint32_t cpu, struct task *t);
@@ -82,6 +91,7 @@ void task_init_cpu(void);
 struct task *task_spawn(const char *name, void (*entry)(void));
 struct task *task_spawn_ring3(const char *name, paddr_t code_phys, size_t code_pages, vaddr_t code_virt, vaddr_t entry_rip, paddr_t shared_phys, vaddr_t shared_virt);
 struct vmspace;
+struct mount_ns;
 struct task *task_spawn_thread(struct task *parent, const char *name, vaddr_t entry_rip, vaddr_t user_rsp, uint64_t fs_base);
 struct task *task_spawn_fork(struct task *parent, const char *name, struct isr_frame *src, uint64_t fs_base, bool share_vm, bool clone_fds, uint32_t *tid_out);
 struct task *task_spawn_vmspace(const char *name, struct vmspace *vs, vaddr_t entry_rip, vaddr_t user_rsp);

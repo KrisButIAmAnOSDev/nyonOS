@@ -37,7 +37,7 @@ int main(void) {
     res_reset_pending(res);
 
     struct stat st;
-    ck(fstatat(AT_FDCWD, "/TEST.TXT", &st, 0), 0);
+    ck(fstatat(AT_FDCWD, "/test/TEST.TXT", &st, 0), 0);
     ck_true(st.st_size == 3000);
     ck_true(S_ISREG(st.st_mode));
     ck(fstatat(AT_FDCWD, "/NOPE.TXT", &st, 0), -1);
@@ -45,19 +45,19 @@ int main(void) {
 
     char lbuf[64];
     errno = 0;
-    ck(readlink("/TEST.TXT", lbuf, sizeof lbuf), -1);
+    ck(readlink("/test/TEST.TXT", lbuf, sizeof lbuf), -1);
     ck(errno == EINVAL, 1);
 
     errno = 0;
-    ck(symlink("/TEST.TXT", "/S2.TXT"), 0);
+    ck(symlink("/test/TEST.TXT", "/S2.TXT"), 0);
     char sbuf[64];
     slong sl = readlink("/S2.TXT", sbuf, sizeof sbuf);
-    ck_true(sl == 9 && memcmp(sbuf, "/TEST.TXT", 9) == 0);
+    ck_true(sl == 14 && memcmp(sbuf, "/test/TEST.TXT", 14) == 0);
     ck(unlink("/S2.TXT"), 0);
 
     errno = 0;
     struct stat s3;
-    ck(link("/TEST.TXT", "/S3.TXT"), 0);
+    ck(link("/test/TEST.TXT", "/S3.TXT"), 0);
     ck(fstatat(AT_FDCWD, "/S3.TXT", &s3, 0), 0);
     ck_true(s3.st_ino == st.st_ino);
     ck(unlink("/S3.TXT"), 0);
@@ -75,18 +75,18 @@ int main(void) {
     ck((slong)s3.st_size, 2);
     ck(unlink("/S5.TXT"), 0);
 
-    ck(chown("/TEST.TXT", 500, 600), 0);
-    ck(fstatat(AT_FDCWD, "/TEST.TXT", &s3, 0), 0);
+    ck(chown("/test/TEST.TXT", 500, 600), 0);
+    ck(fstatat(AT_FDCWD, "/test/TEST.TXT", &s3, 0), 0);
     ck((slong)s3.st_uid, 500);
     ck((slong)s3.st_gid, 600);
-    ck(chown("/TEST.TXT", 1000, 1000), 0);
+    ck(chown("/test/TEST.TXT", 1000, 1000), 0);
 
     struct timespec tsv[2];
     tsv[0].tv_sec = 1000000;
     tsv[0].tv_nsec = 0;
     tsv[1].tv_sec = 1000001;
     tsv[1].tv_nsec = 0;
-    ck(utimensat(AT_FDCWD, "/TEST.TXT", tsv, 0), 0);
+    ck(utimensat(AT_FDCWD, "/test/TEST.TXT", tsv, 0), 0);
 
     {
         int of = open("/S6.TXT", O_RDWR | O_CREAT | O_TRUNC, 0644);
@@ -103,12 +103,12 @@ int main(void) {
         }
     }
 
-    ck(chmod("/TEST.TXT", 0400), 0);
-    ck(access("/TEST.TXT", W_OK), -1);
-    ck(chmod("/TEST.TXT", 0600), 0);
-    ck(access("/TEST.TXT", W_OK), 0);
+    ck(chmod("/test/TEST.TXT", 0400), 0);
+    ck(access("/test/TEST.TXT", W_OK), -1);
+    ck(chmod("/test/TEST.TXT", 0600), 0);
+    ck(access("/test/TEST.TXT", W_OK), 0);
 
-    int fd = open("/TEST.TXT", O_RDONLY);
+    int fd = open("/test/TEST.TXT", O_RDONLY);
     ck_true(fd >= 0);
     if (fd >= 0) {
         ck(fchmod(fd, 0400), 0);

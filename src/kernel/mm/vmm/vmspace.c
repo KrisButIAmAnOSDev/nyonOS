@@ -1,4 +1,5 @@
 #include "kernel/lib/string.h"
+#include "kernel/mm/pagecache/pcache.h"
 #include "vmspace.h"
 #include "kernel/kprintf/kprintf.h"
 #include "kernel/mm/pmm/pmm.h"
@@ -26,7 +27,11 @@ void vmspace_free(struct vmspace *vs) {
 
 bool vm_protect(struct vmspace *vs, vaddr_t addr, size_t pages, uint8_t prot) {
     if (!vs) return false;
-    return vmm_protect(vs->pml4, addr, pages, prot);
+    struct vm_region *r = vm_region_find(vs, addr);
+    bool demand = r && r->demand && r->start == addr && r->end == addr + pages * PAGE_SIZE;
+    if (demand) r->prot = prot;
+    bool ok = vmm_protect(vs->pml4, addr, pages, prot);
+    return ok || demand;
 }
 
 uint64_t vm_flags_for(uint8_t prot) {
@@ -89,6 +94,12 @@ void vm_free_range(struct vmspace *vs, vaddr_t start, vaddr_t end) {
 void vm_destroy(struct vmspace *vs) {
     if (!vs) return;
     if (--vs->refcount > 0) return;
+
+    for (size_t i = 0; i < vs->region_count; i++) {
+        struct vm_region *r = &vs->regions[i];
+        if (r->backing == VM_BACKING_FILE && !r->demand)
+            pcache_map_remove(r->start, (size_t)((r->end - r->start) / PAGE_SIZE));
+    }
 
     if (vs->pml4) {
         vmm_destroy_address_space(vs->pml4);
@@ -217,12 +228,53 @@ bool vm_map_anon_zeroed(struct vmspace *vs, vaddr_t vaddr, size_t pages, uint8_t
     return true;
 }
 
+bool vm_map_anon_demand(struct vmspace *vs, vaddr_t vaddr, size_t pages, uint8_t prot) {
+    if (!vs || !vs->pml4 || pages == 0) return false;
+    if (vaddr & (PAGE_SIZE - 1)) return false;
+    struct vm_region *reg = vm_region_find(vs, vaddr);
+    if (!reg) return false;
+    reg->mapped = false;
+    reg->demand = true;
+    return true;
+}
+
+bool vm_fault_demand(struct vmspace *vs, vaddr_t addr) {
+    if (!vs || !vs->pml4) return false;
+    vaddr_t page = addr & ~(vaddr_t)(PAGE_SIZE - 1);
+    struct vm_region *reg = vm_region_find(vs, page);
+    if (!reg || !reg->demand) return false;
+
+    uint64_t existing = vmm_query_in(vs->pml4, page);
+    if (existing & PAGE_PRESENT) return false;
+
+    paddr_t phys;
+    pmm_set_tag(PMM_TAG_USER);
+    bool got = pmm_alloc(&phys, 1);
+    pmm_set_tag(PMM_TAG_NONE);
+    if (!got) return false;
+    memset((void *)(vmm_hhdm_offset + phys), 0, PAGE_SIZE);
+    if (!vm_commit(vs, page, phys, 1, reg->prot, true)) {
+        pmm_free(phys, 1);
+        return false;
+    }
+    return true;
+}
+
 bool vm_grow_stack(struct vmspace *vs, vaddr_t addr) {
     if (!vs || !vs->has_stack) return false;
     if (addr >= vs->stack_base || addr < vs->stack_bottom) return false;
 
-    vaddr_t need = addr & ~(vaddr_t)(PAGE_SIZE - 1);
-    if (need > vs->stack_bottom) need -= PAGE_SIZE;
+    vaddr_t page = addr & ~(vaddr_t)(PAGE_SIZE - 1);
+    uint64_t entry = vmm_query_in(vs->pml4, page);
+    if (entry & PAGE_PRESENT) return true;
+
+    vaddr_t need = page;
+    while (need > vs->stack_bottom) {
+        vaddr_t prev = need - PAGE_SIZE;
+        uint64_t e = vmm_query_in(vs->pml4, prev);
+        if (e & PAGE_PRESENT) break;
+        need = prev;
+    }
     size_t pages = (size_t)((vs->stack_base - need) / PAGE_SIZE);
     if (pages == 0) return false;
 

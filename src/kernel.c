@@ -19,6 +19,7 @@
 #include "kernel/mm/vmm/vmspace.h"
 #include "kernel/vfs/vfs.h"
 #include "arch/x86_64/acpi/acpi.h"
+#include "arch/x86_64/ioapic/ioapic.h"
 #include "arch/x86_64/hpet/hpet.h"
 
 #define TIMER_HZ 1000
@@ -154,6 +155,8 @@ static void busy_wait_ms(uint64_t ms) {
 }
 
 static uint64_t smp_hhdm_offset;
+static struct acpi_ioapic_info madt_ioapics;
+static struct acpi_override_info madt_overrides;
 static volatile int smp_noaptimer;
 static volatile uint32_t smp_go[MAX_CPUS];
 
@@ -364,24 +367,22 @@ void kmain(void) {
 
     {
         struct acpi_cpu_info cpus;
-        struct acpi_ioapic_info ioapics;
-        struct acpi_override_info overrides;
-        if (acpi_parse_madt(&cpus, &ioapics, &overrides)) {
+        if (acpi_parse_madt(&cpus, &madt_ioapics, &madt_overrides)) {
             kprintf(PRINT_SERIAL, "MADT: lapic_phys=%llx cpus=%u ioapics=%u overrides=%u\n",
                     (unsigned long long)acpi_lapic_phys(), cpus.count,
-                    ioapics.count, overrides.count);
+                    madt_ioapics.count, madt_overrides.count);
             for (uint32_t i = 0; i < cpus.count; i++)
                 kprintf(PRINT_SERIAL, "MADT: cpu%u proc=%u apic=%u %s\n", i,
                         cpus.processor_ids[i], cpus.apic_ids[i],
                         cpus.enabled[i] ? "enabled" : "disabled");
-            for (uint32_t i = 0; i < ioapics.count; i++)
+            for (uint32_t i = 0; i < madt_ioapics.count; i++)
                 kprintf(PRINT_SERIAL, "MADT: ioapic%u id=%u addr=%llx gsi_base=%u\n", i,
-                        ioapics.apic_ids[i], (unsigned long long)ioapics.addresses[i],
-                        ioapics.gsi_bases[i]);
-            for (uint32_t i = 0; i < overrides.count; i++)
+                        madt_ioapics.apic_ids[i], (unsigned long long)madt_ioapics.addresses[i],
+                        madt_ioapics.gsi_bases[i]);
+            for (uint32_t i = 0; i < madt_overrides.count; i++)
                 kprintf(PRINT_SERIAL, "MADT: override src=%u gsi=%u flags=%x\n",
-                        overrides.entries[i].source, overrides.entries[i].gsi,
-                        overrides.entries[i].flags);
+                        madt_overrides.entries[i].source, madt_overrides.entries[i].gsi,
+                        madt_overrides.entries[i].flags);
         }
     }
 
@@ -399,12 +400,19 @@ void kmain(void) {
     cpu_set_lapic_base(lapic_virt);
 
     pic_remap(0x20, 0x28);
-    pic_clear_mask(2);
+
+    uint32_t bsp_apic_id = (uint32_t)lapic_id_read(lapic_virt);
+    ioapic_init(hhdm_offset, &madt_ioapics, &madt_overrides, bsp_apic_id);
+
     idt_init();
     if (!hpet_init(TIMER_HZ))
         pit_init(TIMER_HZ);
     rtc_init();
     lapic_unmask_ext_int(lapic_virt);
+    if (ioapic_available()) {
+        pic_mask_all();
+        kprintf(PRINT_SERIAL, "IOAPIC: active, PIC disabled\n");
+    }
 
     if (limine_paging_request.response) {
         cpu_paging_mode_report(limine_paging_request.response->mode, true);
@@ -484,6 +492,12 @@ void kmain(void) {
     irq_install(0, pit_handler);
     irq_install(1, keyboard_handler);
     keyboard_init();
+
+    if (ioapic_available()) {
+        ioapic_set_mask(1, false, &madt_overrides);
+        ioapic_balance_irqs();
+        kprintf(PRINT_SERIAL, "IOAPIC: keyboard enabled\n");
+    }
 
     kprintf(PRINT_SERIAL, "nyonOS: init done\n");
 
@@ -606,7 +620,6 @@ void kmain(void) {
             timed_test("futex", futex_pair_test);
             timed_test("exec", exectest_run);
             timed_test("mandel", mandel_run);
-            timed_test("features", featuretest_run);
             timed_test("tls", tlstest_run);
             timed_test("proc", proctest_run);
             timed_test("clk", clktest_run);
@@ -634,9 +647,6 @@ void kmain(void) {
         elf_run_test();
         test_time_end("elf_run", er_start);
     }
-
-
-
 
     fs_sync();
 

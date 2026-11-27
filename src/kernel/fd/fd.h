@@ -186,7 +186,7 @@ void *poll_chan(void);
 int64_t fd_read(struct task *t, int fd, void *ubuf, uint32_t len);
 int64_t fd_write(struct task *t, int fd, const void *ubuf, uint32_t len);
 int64_t fd_lseek(struct task *t, int fd, int64_t off, int whence);
-int fd_open(struct task *t, const char *path, uint32_t oflags);
+int fd_open(struct task *t, const char *path, uint32_t oflags, uint32_t mode);
 int fd_open_dev(struct task *t, uint32_t dev_id, uint32_t oflags, fs_node_t *node);
 
 #endif

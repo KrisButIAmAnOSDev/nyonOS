@@ -392,6 +392,7 @@ struct task *task_spawn(const char *name, void (*entry)(void)) {
     t->sig_terminate = false;
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    task_init_creds(t);
     task_pgrp_join(t, 0, 0);
     t->name = name;
 
@@ -510,6 +511,7 @@ static struct task *spawn_ring3(const char *name, paddr_t code_phys, size_t code
     t->sig_terminate = false;
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    task_init_creds(t);
     task_pgrp_join(t, 0, 0);
     t->name = name;
     fd_table_init(t);
@@ -559,6 +561,7 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
     vm_ref(vs);
     t->vs = vs;
     t->pml4 = vs->pml4;
+    t->mnt_ns = parent->mnt_ns;
     t->fs_base = fs_base;
     t->exit_code = 0;
     t->blocked = false;
@@ -592,6 +595,13 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
     t->sig_terminate = false;
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    t->uid = parent->uid;
+    t->euid = parent->euid;
+    t->suid = parent->suid;
+    t->gid = parent->gid;
+    t->egid = parent->egid;
+    t->sgid = parent->sgid;
+    t->umask = parent->umask;
     /* group inherited above */
     t->name = name;
 
@@ -736,6 +746,7 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     t->fs_base = fs_base;
     t->pml4 = pml4;
     t->vs = child_vs;
+    t->mnt_ns = parent->mnt_ns;
     t->exit_code = 0;
     t->blocked = false;
     t->vfork_child = 0;
@@ -774,6 +785,13 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     t->sig_terminate = false;
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    t->uid = parent->uid;
+    t->euid = parent->euid;
+    t->suid = parent->suid;
+    t->gid = parent->gid;
+    t->egid = parent->egid;
+    t->sgid = parent->sgid;
+    t->umask = parent->umask;
     /* group inherited above */
     t->name = name;
 
@@ -936,6 +954,7 @@ struct task *task_spawn_vmspace(const char *name, struct vmspace *vs, vaddr_t en
     t->sig_terminate = false;
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    task_init_creds(t);
     task_pgrp_join(t, 0, 0);
     t->name = name;
 
@@ -964,6 +983,13 @@ static void task_release_wait(struct task *t, size_t idx) {
     } else {
         task_wake_broadcast();
     }
+}
+
+void task_init_creds(struct task *t) {
+    if (!t) return;
+    t->uid = t->euid = t->suid = 0;
+    t->gid = t->egid = t->sgid = 0;
+    t->umask = 022;
 }
 
 static struct task *pick_next(uint32_t me) {

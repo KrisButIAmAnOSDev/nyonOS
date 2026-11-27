@@ -1195,18 +1195,22 @@ int fd_install_stdio(struct task *t) {
     return 0;
 }
 
-int fd_open(struct task *t, const char *path, uint32_t oflags) {
+int fd_open(struct task *t, const char *path, uint32_t oflags, uint32_t mode) {
     uint32_t pl = 0;
     while (path[pl]) pl++;
     if (pl > FD_PATH_MAX) return FD_ENAMETOOLONG;
 
+    uint32_t create_mode = (mode & 07777) & ~t->umask;
+    uint32_t create_uid = t->euid;
+    uint32_t create_gid = t->egid;
+
     fs_node_t node;
     if (!fs_lookup(path, &node)) {
         if (!(oflags & FD_OPEN_CREATE)) return FD_ENOENT;
-        int r = fs_create(path, &node);
+        int r = fs_create(path, &node, create_mode, create_uid, create_gid);
         if (r) return r;
     } else if (oflags & FD_OPEN_CREATE) {
-        int r = fs_create(path, &node);
+        int r = fs_create(path, &node, create_mode, create_uid, create_gid);
         if (r != ABI_EEXIST) return r;
         if (!fs_lookup(path, &node)) return FD_ENOENT;
     }
@@ -1219,8 +1223,16 @@ int fd_open(struct task *t, const char *path, uint32_t oflags) {
     if (node.is_dir && !(oflags & FD_OPEN_DIR)) return FD_EISDIR;
     if (node.is_dir && (oflags & FD_OPEN_MODE) != FD_OPEN_READ) return FD_EISDIR;
 
-    uint32_t rights = 0;
     uint32_t omode = oflags & FD_OPEN_MODE;
+    int want = 0;
+    if (omode != FD_OPEN_WRITE) want |= 4;
+    if (omode != FD_OPEN_READ) want |= 2;
+    if (want) {
+        int pr = vfs_permission(&node, want, t);
+        if (pr) return pr;
+    }
+
+    uint32_t rights = 0;
     if (node.is_dir) {
         rights |= FD_RIGHT_GETDENT;
     } else {

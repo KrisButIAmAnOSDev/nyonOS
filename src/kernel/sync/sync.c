@@ -47,7 +47,7 @@ void spin_lock_irqsave(spinlock_t *l, uint64_t *flags) {
 
 void spin_unlock_irqrestore(spinlock_t *l, uint64_t flags) {
     spin_unlock(l);
-    if (!(flags & 0x200)) __asm__ volatile("sti" ::: "memory");
+    if (flags & 0x200) __asm__ volatile("sti" ::: "memory");
 }
 
 static void lock_panic(const char *what, lock_id_t a, lock_id_t b) {

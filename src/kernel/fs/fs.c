@@ -1106,7 +1106,8 @@ static int fs_node_truncate_inner(fs_node_t *node) {
     return fs_node_sync_entry(node);
 }
 
-static int fs_create_inner(const char *path, fs_node_t *out) {
+static int fs_create_inner(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid) {
+    (void)mode; (void)uid; (void)gid;
     fs_node_t parent;
     char name[FS_MAX_NAME + 2];
     int r = fs_resolve_parent(path, &parent, name, sizeof name);

@@ -22,4 +22,8 @@ task_resume_asm:
 
     lea rsp, [r11+136]
     mov r11, [rsp-104]
+    test qword ptr [rsp + 8], 3
+    jz 1f
+    swapgs
+1:
     iretq

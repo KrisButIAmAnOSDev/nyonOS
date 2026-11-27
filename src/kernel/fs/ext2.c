@@ -1528,7 +1528,7 @@ static bool e2_lstat(const char *path, fs_node_t *out) {
     spin_unlock(&e2_lock);
     return ok;
 }
-static int e2_create_locked(const char *path, fs_node_t *out) {
+static int e2_create_locked(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid) {
     fs_node_t tmp;
     if (!out) out = &tmp;
     char dirpath[FS_PATH_MAX];
@@ -1549,8 +1549,12 @@ static int e2_create_locked(const char *path, fs_node_t *out) {
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     memset(inode, 0, sizeof inode);
     e2_stamp_generation(inode);
-    uint16_t *mode = (uint16_t *)(inode + 0);
-    *mode = 0x8000 | 0644;
+    uint16_t *modep = (uint16_t *)(inode + 0);
+    *modep = 0x8000 | (mode & 07777);
+    uint16_t *uidp = (uint16_t *)(inode + 2);
+    *uidp = (uint16_t)uid;
+    uint16_t *gidp = (uint16_t *)(inode + 24);
+    *gidp = (uint16_t)gid;
     uint16_t *links = (uint16_t *)(inode + 26);
     *links = 1;
     uint32_t *mtime = (uint32_t *)(inode + 16);
@@ -1559,7 +1563,6 @@ static int e2_create_locked(const char *path, fs_node_t *out) {
     *ctime = *mtime;
     uint32_t *atime = (uint32_t *)(inode + 8);
     *atime = *mtime;
-    e2_inherit_ids(inode, dir.cluster);
 
     if (!e2_write_inode(ino, inode)) {
         e2_free_inode(ino);
@@ -1913,10 +1916,10 @@ static int e2_resize(fs_node_t *node, uint32_t size) {
     return r;
 }
 
-static int e2_create(const char *path, fs_node_t *out) {
+static int e2_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid) {
     int r;
     spin_lock(&e2_lock);
-    r = e2_create_locked(path, out);
+    r = e2_create_locked(path, out, mode, uid, gid);
     spin_unlock(&e2_lock);
     return r;
 }

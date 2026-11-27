@@ -68,8 +68,8 @@ static slong abi_probe(int use_int80) {
     abi_want[5] = 0x7777777777777777UL;
     abi_want[6] = 0x8888888888888888UL;
     abi_area.st.size = 0;
-    const char *src = "/TEST.TXT";
-    for (int i = 0; i < 10; i++) abi_area.path[i] = src[i];
+    const char *src = "/test/TEST.TXT";
+    for (int i = 0; i < 15; i++) abi_area.path[i] = src[i];
 
     ulong rc = 0;
 
@@ -143,7 +143,7 @@ int main(void) {
 
     res_reset_pending(res);
 
-    slong f = sys_open("/TEST.TXT", O_RDONLY);
+    slong f = sys_open("/test/TEST.TXT", O_RDONLY);
     ck(f >= 0, 1);
     if (f < 0) goto done;
     int fd = (int)f;
@@ -157,13 +157,13 @@ int main(void) {
 
     ck(sys_fstat(fd, &st), 0);
     ck((slong)st.size, 3000);
-    ck(sys_stat("/TEST.TXT", &st), 0);
+    ck(sys_stat("/test/TEST.TXT", &st), 0);
     ck((slong)st.size, 3000);
 
     ck(sys_isatty(fd), 0);
     ck(sys_isatty(1), 1);
 
-    slong d = sys_open("/SUB", O_RDONLY | O_DIRECTORY);
+    slong d = sys_open("/test/SUB", O_RDONLY | O_DIRECTORY);
     ck(d >= 0, 1);
     if (d >= 0) {
         ck(sys_getdents((int)d, 0, &dent), 1);
@@ -223,7 +223,7 @@ int main(void) {
     ck(sys_read(fd, buf, 4), EBADF);
     ck(sys_close(fd), EBADF);
     ck(sys_open("/NOPE.TXT", O_RDONLY), ENOENT);
-    ck(sys_open("/SUB", O_RDONLY), EISDIR);
+    ck(sys_open("/test/SUB", O_RDONLY), EISDIR);
     ck(sys_read(0, (void *)0xffffffff80000000UL, 8), EFAULT);
     ck(sys_write(1, "1", 1), 1);
 
@@ -398,7 +398,7 @@ int main(void) {
         }
     }
 
-    slong cf = sys_open("/TEST.TXT", O_RDONLY | O_CLOEXEC);
+    slong cf = sys_open("/test/TEST.TXT", O_RDONLY | O_CLOEXEC);
     ck(cf >= 0, 1);
     ck(sys_fcntl((int)cf, F_GETFD, 0), 1);
     slong cd = sys_dup((int)cf, 1, 0);
@@ -415,8 +415,8 @@ int main(void) {
     uint32_t cpid = 0;
     slong pid = sys_fork((uint32_t *)&cpid);
     if (pid == 0) {
-        int cfd = (int)sys_open("/TEST.TXT", O_RDONLY | O_CLOEXEC);
-        int ifd = (int)sys_open("/TEST.TXT", O_RDONLY);
+        int cfd = (int)sys_open("/test/TEST.TXT", O_RDONLY | O_CLOEXEC);
+        int ifd = (int)sys_open("/test/TEST.TXT", O_RDONLY);
         char n1[8], n2[8];
         itoa(n1, cfd);
         itoa(n2, ifd);

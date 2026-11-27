@@ -8,6 +8,7 @@
 .global syscall_entry
 .type syscall_entry,@function
 syscall_entry:
+    swapgs
     cmp  byte ptr gs:PERCPU_CLAC_OK_OFF, 0
     je   .skip_clac
     clac
@@ -66,6 +67,7 @@ syscall_entry:
     mov  rcx, [rsp]
     mov  r11, [rsp + 16]
     mov  rsp, [rsp + 24]
+    swapgs
     sysretq
 
 .slow_return:
@@ -86,4 +88,5 @@ syscall_entry:
     pop  rax
 
     add  rsp, 16
+    swapgs
     iretq

@@ -7,6 +7,10 @@
 isr_stub_syscall:
     push 0
     push 0x80
+    test qword ptr [rsp + 24], 3
+    jz 1f
+    swapgs
+1:
     push rax
     push rbx
     push rcx
@@ -43,4 +47,8 @@ isr_stub_syscall:
     pop rax
 
     add rsp, 16
+    test qword ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:
     iretq

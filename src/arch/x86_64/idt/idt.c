@@ -8,6 +8,9 @@
 #include "kernel/mm/vmm/vmspace.h"
 #include "arch/x86_64/pic/pic.h"
 #include "arch/x86_64/pit/pit.h"
+#include "arch/x86_64/ioapic/ioapic.h"
+#include "arch/x86_64/lapic/lapic.h"
+#include "arch/x86_64/cpu/cpu.h"
 
 static inline uint64_t read_cr2(void) {
     uint64_t cr2;
@@ -97,11 +100,20 @@ void irq_dispatch(struct isr_frame* frame) {
 
     uint8_t irq = (uint8_t)(vector - IDT_FIRST_IRQ);
 
+    bool level = ioapic_available() && ioapic_irq_is_level(irq);
+    if (level) ioapic_set_mask(irq, true, 0);
+
+    if (ioapic_available()) {
+        uint64_t lapic = cpu_self()->lapic_base;
+        if (lapic) lapic_eoi(lapic);
+    }
     if (irq >= 8) pic_send_eoi(8);
     pic_send_eoi(0);
 
     if (irq_handlers[irq]) irq_handlers[irq](frame);
     else spurious_irq_count++;
+
+    if (level) ioapic_set_mask(irq, false, 0);
 }
 
 static int exception_signal(uint64_t vector) {
@@ -123,6 +135,13 @@ void exception_handler(struct isr_frame* frame) {
             vmm_cow_resolve(cow->pml4, (vaddr_t)read_cr2())) {
             return;
         }
+    }
+
+    {
+        struct task *dt = task_current();
+        if (frame->interrupt_number == 14 && dt && dt->vs &&
+            vm_fault_demand(dt->vs, (vaddr_t)read_cr2()))
+            return;
     }
 
     if ((frame->cs & 3) == 0 && usermode_recover_copy(frame)) return;

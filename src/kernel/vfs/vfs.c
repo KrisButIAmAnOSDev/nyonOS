@@ -3,21 +3,40 @@
 #include "kernel/sync/sync.h"
 #include "abi/abi.h"
 #include "kernel/mm/pagecache/pcache.h"
+#include "kernel/multitask/task.h"
+#include "kernel/mm/heap/heap.h"
 
 #include "kernel/lib/string.h"
 #include "kernel/lib/string.h"
 
-#define VFS_MAX_MOUNTS 8
+static mount_ns_t kernel_ns;
 
-typedef struct {
-    char prefix[FS_MAX_NAME];
-    size_t plen;
-    const struct fs_ops *ops;
-} vfs_mount_t;
+static struct mount_ns *current_ns(void) {
+    struct task *t = task_current();
+    if (t && t->mnt_ns) return t->mnt_ns;
+    return &kernel_ns;
+}
 
-static vfs_mount_t mounts[VFS_MAX_MOUNTS];
-static uint32_t mount_count;
-static const struct fs_ops *vfs_default_ops;
+struct mount_ns *mount_ns_kernel(void) { return &kernel_ns; }
+
+struct mount_ns *mount_ns_clone(struct mount_ns *ns) {
+    if (!ns) ns = &kernel_ns;
+    struct mount_ns *copy = kmalloc(sizeof(struct mount_ns));
+    if (!copy) return NULL;
+    *copy = *ns;
+    copy->refcount = 1;
+    return copy;
+}
+
+void mount_ns_unref(struct mount_ns *ns) {
+    if (!ns || ns == &kernel_ns) return;
+    if (__atomic_sub_fetch(&ns->refcount, 1, __ATOMIC_RELAXED) == 0)
+        kfree(ns);
+}
+
+#define mounts (current_ns()->mounts)
+#define mount_count (current_ns()->mount_count)
+#define vfs_default_ops (current_ns()->default_ops)
 
 #define VFS_PATH_CACHE_SIZE 128
 
@@ -242,11 +261,11 @@ bool vfs_lstat(const char *path, fs_node_t *out) {
     return vfs_lookup(path, out);
 }
 
-int vfs_create(const char *path, fs_node_t *out) {
+int vfs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid) {
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops || !ops->create) return -ABI_ENOENT;
-    int r = ops->create(path + strip, out);
+    int r = ops->create(path + strip, out, mode, uid, gid);
     if (r == 0) vfs_path_flush();
     return r;
 }
@@ -396,8 +415,8 @@ int fs_node_resize(fs_node_t *node, uint32_t size) {
     return vfs_resize(node, size);
 }
 
-int fs_create(const char *path, fs_node_t *out) {
-    return vfs_create(path, out);
+int fs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid) {
+    return vfs_create(path, out, mode, uid, gid);
 }
 
 int fs_mkdir(const char *path, fs_node_t *out) {
@@ -441,6 +460,26 @@ int fs_node_chown(fs_node_t *node, int uid, int gid) {
 
 int fs_statfs(fs_statfs_t *out) {
     return vfs_statfs(out);
+}
+
+int vfs_permission(const fs_node_t *node, int want, struct task *t) {
+    if (!node) return ABI_EINVAL;
+    if (!t) return 0;
+    if (t->euid == 0) return 0;
+
+    uint32_t mode = node->mode;
+    int bits;
+    if (t->euid == node->uid)
+        bits = (mode >> 6) & 7;
+    else if (t->egid == node->gid)
+        bits = (mode >> 3) & 7;
+    else
+        bits = mode & 7;
+
+    if (want & 4 && !(bits & 4)) return ABI_EACCES;
+    if (want & 2 && !(bits & 2)) return ABI_EACCES;
+    if (want & 1 && !(bits & 1)) return ABI_EACCES;
+    return 0;
 }
 
 bool fs_sync(void) {

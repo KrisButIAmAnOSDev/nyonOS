@@ -5,8 +5,28 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+struct task;
+
 #define FS_MAX_NAME  256
 #define FS_PATH_MAX  1024
+#define VFS_MAX_MOUNTS 8
+
+typedef struct {
+    char prefix[FS_MAX_NAME];
+    size_t plen;
+    const struct fs_ops *ops;
+} vfs_mount_t;
+
+typedef struct mount_ns {
+    vfs_mount_t mounts[VFS_MAX_MOUNTS];
+    uint32_t mount_count;
+    const struct fs_ops *default_ops;
+    uint32_t refcount;
+} mount_ns_t;
+
+struct mount_ns *mount_ns_kernel(void);
+struct mount_ns *mount_ns_clone(struct mount_ns *ns);
+void mount_ns_unref(struct mount_ns *ns);
 
 typedef struct {
     char name[FS_MAX_NAME];
@@ -42,7 +62,7 @@ struct fs_ops {
     int (*write)(fs_node_t *node, uint32_t offset, const void *buf, uint32_t len);
     int (*truncate)(fs_node_t *node);
     int (*resize)(fs_node_t *node, uint32_t size);
-    int (*create)(const char *path, fs_node_t *out);
+    int (*create)(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid);
     int (*mkdir)(const char *path, fs_node_t *out);
     int (*unlink)(const char *path);
     int (*rmdir)(const char *path);
@@ -71,13 +91,14 @@ bool fs_node_read(const fs_node_t *node, uint32_t offset, void *buf, uint32_t le
 int fs_node_write(fs_node_t *node, uint32_t offset, const void *buf, uint32_t len);
 int fs_node_truncate(fs_node_t *node);
 int fs_node_resize(fs_node_t *node, uint32_t size);
-int fs_create(const char *path, fs_node_t *out);
+int fs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid);
 int fs_mkdir(const char *path, fs_node_t *out);
 int fs_unlink(const char *path);
 int fs_rmdir(const char *path);
 int fs_utimens(const char *path, int64_t atime, int64_t mtime);
 int fs_node_utimens(fs_node_t *node, int64_t atime, int64_t mtime);
 bool fs_sync(void);
+int vfs_permission(const fs_node_t *node, int want, struct task *t);
 
 int fs_node_chattr(fs_node_t *node, uint32_t mode);
 int fs_symlink(const char *target, const char *path);
@@ -98,7 +119,7 @@ bool vfs_read(const fs_node_t *node, uint32_t offset, void *buf, uint32_t len);
 int vfs_write(fs_node_t *node, uint32_t offset, const void *buf, uint32_t len);
 int vfs_truncate(fs_node_t *node);
 int vfs_resize(fs_node_t *node, uint32_t size);
-int vfs_create(const char *path, fs_node_t *out);
+int vfs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid);
 int vfs_mkdir(const char *path, fs_node_t *out);
 int vfs_unlink(const char *path);
 int vfs_rmdir(const char *path);

@@ -37,6 +37,10 @@ isr_stub_shootdown:
 
 .global isr_common
 isr_common:
+    test qword ptr [rsp + 24], 3
+    jz 1f
+    swapgs
+1:
     cld
     push rax
     push rbx
@@ -92,6 +96,10 @@ isr_common:
     pop rbx
     pop rax
     add rsp, 16
+    test qword ptr [rsp + 8], 3
+    jz 2f
+    swapgs
+2:
     iretq
 
 .global isr_stub_0

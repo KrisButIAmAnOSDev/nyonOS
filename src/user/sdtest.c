@@ -27,7 +27,7 @@ int main(void) {
 	ck("sched_yield succeeds", sched_yield(), 0);
 	ck("getpid is stable", getpid(), pid);
 
-	int d = open("/TEST.TXT", O_RDONLY);
+	int d = open("/test/TEST.TXT", O_RDONLY);
 	ck("open /TEST.TXT succeeds", d >= 0, 1);
 
 	int d2 = dup(d);
@@ -52,13 +52,13 @@ int main(void) {
 	ck("rmdir through libc", rmdir("/SDTEST.DIR"), 0);
 	ck("rmdir of a missing dir fails", rmdir("/SDTEST.DIR") == -1 && errno == ENOENT, 1);
 
-	int wfd = open("/SDTEST.TXT", O_WRONLY | O_CREAT | O_TRUNC);
+	int wfd = open("/test/SDTEST.TXT", O_WRONLY | O_CREAT | O_TRUNC);
 	ck("create for writing through libc", wfd >= 0, 1);
 	ck("write through libc", write(wfd, "sdtest payload", 14), 14);
 	ck("fsync through libc", fsync(wfd), 0);
 	close(wfd);
 
-	int rfd = open("/SDTEST.TXT", O_RDONLY);
+	int rfd = open("/test/SDTEST.TXT", O_RDONLY);
 	ck("reopen for reading through libc", rfd >= 0, 1);
 	char rb[32];
 	ck("read back through libc", read(rfd, rb, 14), 14);
@@ -66,13 +66,13 @@ int main(void) {
 	ck("the payload matches", strcmp(rb, "sdtest payload") == 0, 1);
 	close(rfd);
 
-	ck("truncate through libc", truncate("/SDTEST.TXT", 4), 0);
-	rfd = open("/SDTEST.TXT", O_RDONLY);
+	ck("truncate through libc", truncate("/test/SDTEST.TXT", 4), 0);
+	rfd = open("/test/SDTEST.TXT", O_RDONLY);
 	ck("the truncated size", lseek(rfd, 0, SEEK_END), 4);
 	close(rfd);
 
-	ck("unlink through libc", unlink("/SDTEST.TXT"), 0);
-	ck("the file is gone", open("/SDTEST.TXT", O_RDONLY) < 0, 1);
+	ck("unlink through libc", unlink("/test/SDTEST.TXT"), 0);
+	ck("the file is gone", open("/test/SDTEST.TXT", O_RDONLY) < 0, 1);
 
 	printf(fails ? "SYSD: FAILED\n" : "SYSD: PASSED\n");
 	return 0;

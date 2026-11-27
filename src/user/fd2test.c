@@ -145,8 +145,8 @@ static void dir_test(void) {
     ck(sys_mkdir(DSUB, 0755), 0);
     ck(sys_open(DSUB, O_WRONLY | O_DIRECTORY), EISDIR);
     ck(sys_unlinkat(AT_FDCWD, DSUB, 0), EISDIR);
-    ck(sys_rmdir("/TEST.TXT"), ENOTDIR);
-    ck(sys_mkdir("/TEST.TXT", 0755), EEXIST);
+    ck(sys_rmdir("/test/TEST.TXT"), ENOTDIR);
+    ck(sys_mkdir("/test/TEST.TXT", 0755), EEXIST);
     ck(sys_rmdir(DDIR), ENOTEMPTY);
 
     int fd = (int)sys_open(DFILE, O_WRONLY | O_CREAT);
@@ -170,7 +170,7 @@ static void dir_test(void) {
 }
 
 static void dup_test(void) {
-    int f = (int)sys_open("/TEST.TXT", O_RDONLY);
+    int f = (int)sys_open("/test/TEST.TXT", O_RDONLY);
     ck_true(f >= 0);
     if (f < 0) return;
 
@@ -185,7 +185,7 @@ static void dup_test(void) {
     ck(sys_fcntl(5, F_GETFD, 0) & 1, 1);
     ck(sys_close(5), 0);
 
-    int c = (int)sys_open("/TEST.TXT", O_RDONLY | O_CLOEXEC);
+    int c = (int)sys_open("/test/TEST.TXT", O_RDONLY | O_CLOEXEC);
     ck_true(c >= 0);
     if (c >= 0) {
         ck(sys_fcntl(c, F_GETFD, 0) & 1, 1);
@@ -212,7 +212,7 @@ static void dup_test(void) {
     int opened = 0;
     int last = 0;
     for (int i = 0; i < 300; i++) {
-        int fd = (int)sys_open("/TEST.TXT", O_RDONLY);
+        int fd = (int)sys_open("/test/TEST.TXT", O_RDONLY);
         if (fd < 0) { last = fd; break; }
         opened++;
     }
@@ -222,7 +222,7 @@ static void dup_test(void) {
 }
 
 static void nonblock_test(void) {
-    int fd = (int)sys_open("/TEST.TXT", O_RDONLY | O_NONBLOCK);
+    int fd = (int)sys_open("/test/TEST.TXT", O_RDONLY | O_NONBLOCK);
     ck_true(fd >= 0);
     if (fd < 0) return;
     ck(sys_fcntl(fd, F_GETFL, 0) & O_NONBLOCK, O_NONBLOCK);

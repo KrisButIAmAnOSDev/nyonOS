@@ -56,7 +56,7 @@ int main(void) {
 		printf("    FAIL nanosleep returned error\n");
 	}
 
-	int fd = open("/TEST.TXT", O_RDONLY);
+	int fd = open("/test/TEST.TXT", O_RDONLY);
 	if (fd >= 0) {
 		int copy = dup(fd);
 		ck(copy >= 0, "dup returns a new fd");
@@ -71,7 +71,7 @@ int main(void) {
 			close(fd);
 		}
 
-		int spare = open("/TEST.TXT", O_RDONLY);
+		int spare = open("/test/TEST.TXT", O_RDONLY);
 		if (spare >= 0) {
 			int moved = dup2(spare, 30);
 			ck(moved == 30, "dup2 returns the new fd");

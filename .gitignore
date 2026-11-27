@@ -9,4 +9,5 @@ src/user/*.d
 toolchain16/
 build/
 tools/nano.bin
+AGENTS.md
 __pycache__/
