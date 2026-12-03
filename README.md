@@ -1,6 +1,6 @@
 # nyonOS
 
-![A unstable x86_64 hobby OS kernel written from scratch. Boots via Limine on BIOS/UEFI with idk](images/logo.png)
+![A unstable not-usable x86_64 hobby OS kernel written from scratch. Boots via Limine on BIOS/UEFI with idk](images/logo.png)
 
 super unstable x86_64 hobby os
 
@@ -12,7 +12,8 @@ super unstable x86_64 hobby os
 - **VGA framebuffer rendering** with 8x16 font (from `kbd` package, GPL-3.0)
 - **elf loader (working!!!)** yea its working
 - **mlibc ruuning (mlibc port ig?)** its running 
-- **Working pmm and vmm** it works,at least (and 5lvl paging)
+- **Working tiny c compiler,sdl2,lua and micropython port!** gotta port even more
+- **maybe Working pc speaker,sb16 (cant test) and ac97 dirver**
 - **"bash and (user-provided) busybox "** running
 
 ## Credits
