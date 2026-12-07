@@ -113,9 +113,13 @@ bool acpi_init(uint64_t rsdp_phys, uint64_t hhdm) {
     for (uint64_t i = 0; i < count; i++) {
         uint64_t addr;
         if (wide) {
-            addr = *(uint64_t *)((uint8_t *)root + entries_off + i * 8);
+            addr = 0;
+            for (int b = 7; b >= 0; b--)
+                addr = (addr << 8) | ((uint8_t *)root)[entries_off + i * 8 + b];
         } else {
-            addr = *(uint32_t *)((uint8_t *)root + entries_off + i * 4);
+            addr = 0;
+            for (int b = 3; b >= 0; b--)
+                addr = (addr << 8) | ((uint8_t *)root)[entries_off + i * 4 + b];
         }
         add_table(addr);
     }

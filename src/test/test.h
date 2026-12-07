@@ -23,7 +23,6 @@ void procfs_test(void);
 void futex_pair_test(void);
 void sysdep_test(void);
 void exectest_run(void);
-void mandel_run(void);
 void tlstest_run(void);
 void proctest_run(void);
 void clktest_run(void);

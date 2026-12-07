@@ -59,6 +59,13 @@ static uint8_t cfg_read8(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off) {
     return (uint8_t)((v >> ((off & 3) * 8)) & 0xFF);
 }
 
+static void cfg_write8(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint8_t val) {
+    uint32_t v = cfg_read32(bus, slot, func, off);
+    uint32_t shift = (uint32_t)((off & 3) * 8);
+    v = (v & ~(0xFFu << shift)) | ((uint32_t)val << shift);
+    cfg_write32(bus, slot, func, off, v);
+}
+
 static bool probe_function(uint8_t bus, uint8_t slot, uint8_t func) {
     uint32_t id = cfg_read32(bus, slot, func, PCI_HDR_VENDOR);
     uint16_t vendor = (uint16_t)(id & 0xFFFF);
@@ -337,4 +344,31 @@ const pci_device_t *pci_find_class(uint8_t class_code, uint8_t subclass) {
         if (devices[i].class_code == class_code && devices[i].subclass == subclass)
             return &devices[i];
     return NULL;
+}
+
+void pci_enable_busmaster(pci_device_t *dev) {
+    if (!dev) return;
+    uint16_t cmd = dev->command | PCI_CMD_IO | PCI_CMD_MEMORY | PCI_CMD_MASTER;
+    cfg_write16(dev->bus, dev->slot, dev->func, PCI_HDR_COMMAND, cmd);
+    dev->command = cmd;
+}
+
+uint16_t pci_config_read16(const pci_device_t *dev, uint8_t off) {
+    if (!dev) return 0;
+    return cfg_read16(dev->bus, dev->slot, dev->func, off);
+}
+
+void pci_config_write16(const pci_device_t *dev, uint8_t off, uint16_t val) {
+    if (!dev) return;
+    cfg_write16(dev->bus, dev->slot, dev->func, off, val);
+}
+
+uint8_t pci_config_read8(const pci_device_t *dev, uint8_t off) {
+    if (!dev) return 0;
+    return cfg_read8(dev->bus, dev->slot, dev->func, off);
+}
+
+void pci_config_write8(const pci_device_t *dev, uint8_t off, uint8_t val) {
+    if (!dev) return;
+    cfg_write8(dev->bus, dev->slot, dev->func, off, val);
 }

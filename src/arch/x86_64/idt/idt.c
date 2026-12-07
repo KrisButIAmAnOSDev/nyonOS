@@ -6,6 +6,7 @@
 #include "kernel/multitask/task.h"
 #include "kernel/mm/vmm/vmm.h"
 #include "kernel/mm/vmm/vmspace.h"
+#include "kernel/debug/coredump.h"
 #include "arch/x86_64/pic/pic.h"
 #include "arch/x86_64/pit/pit.h"
 #include "arch/x86_64/ioapic/ioapic.h"
@@ -111,7 +112,7 @@ void irq_dispatch(struct isr_frame* frame) {
     pic_send_eoi(0);
 
     if (irq_handlers[irq]) irq_handlers[irq](frame);
-    else spurious_irq_count++;
+    if (!irq_handlers[irq]) spurious_irq_count++;
 
     if (level) ioapic_set_mask(irq, false, 0);
 }
@@ -158,6 +159,7 @@ void exception_handler(struct isr_frame* frame) {
         }
 
         if (!t || !t->expect_fault) {
+            core_dump(t, frame, signal);
             kprintf(PRINT_BOTH, "\ntask %s killed by CPU exception, vector 0x%llx\n", name, (unsigned long long)vector);
             kprintf(PRINT_BOTH, "  faulting rip=0x%llx err=0x%llx cr2=0x%llx signal=%d\n", (unsigned long long)frame->rip, (unsigned long long)frame->error_code, (unsigned long long)read_cr2(), signal);
             kprintf(PRINT_BOTH, "  rax=0x%llx rdi=0x%llx rsi=0x%llx rbx=0x%llx rbp=0x%llx\n", (unsigned long long)frame->rax, (unsigned long long)frame->rdi, (unsigned long long)frame->rsi, (unsigned long long)frame->rbx, (unsigned long long)frame->rbp);

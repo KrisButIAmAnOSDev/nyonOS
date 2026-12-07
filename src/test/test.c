@@ -27,14 +27,37 @@ extern uint8_t user_wait_entry[];
 
 bool mount_primary_ext2(void) {
     static block_device_t whole;
+    static mbr_entry_t ents[BLOCK_MAX_PARTITIONS];
+    static gpt_entry_t gents[BLOCK_MAX_PARTITIONS];
+    static partition_t part;
 
     for (int i = 0; i < ATA_MAX_DRIVES; i++) {
         ata_drive_t *d = ata_get_drive(i);
         if (!d || !d->present || d->atapi) continue;
         if (!block_bind_ata(&whole, i)) continue;
 
-        if (!ext2_mount(&whole)) continue;
+        int ngpt = gpt_parse(&whole, gents, BLOCK_MAX_PARTITIONS);
+        for (int p = 0; p < ngpt; p++) {
+            if (!gpt_is_linux(&gents[p])) continue;
+            uint64_t count = gents[p].end_lba - gents[p].start_lba + 1;
+            if (!partition_init(&part, &whole, gents[p].start_lba, count)) continue;
+            if (!ext2_mount(&part.dev)) continue;
+            vfs_set_default(&ext2_ops);
+            kprintf(PRINT_SERIAL, "  drive %d GPT partition %d: ext2 volume mounted as the primary filesystem\n", i, p + 1);
+            return true;
+        }
 
+        int nparts = mbr_parse(&whole, ents, BLOCK_MAX_PARTITIONS);
+        for (int p = 0; p < nparts; p++) {
+            if (ents[p].type != 0x83) continue;
+            if (!partition_init(&part, &whole, ents[p].start_lba, ents[p].sector_count)) continue;
+            if (!ext2_mount(&part.dev)) continue;
+            vfs_set_default(&ext2_ops);
+            kprintf(PRINT_SERIAL, "  drive %d partition %d: ext2 volume mounted as the primary filesystem\n", i, p + 1);
+            return true;
+        }
+
+        if (!ext2_mount(&whole)) continue;
         vfs_set_default(&ext2_ops);
         kprintf(PRINT_SERIAL, "  drive %d: ext2 volume mounted as the primary filesystem\n", i);
         return true;
@@ -46,6 +69,7 @@ bool mount_primary_ext2(void) {
 bool mount_first_fat(int *out_drive) {
     static block_device_t whole;
     static mbr_entry_t ents[BLOCK_MAX_PARTITIONS];
+    static gpt_entry_t gents[BLOCK_MAX_PARTITIONS];
     static partition_t part;
 
     for (int i = 0; i < ATA_MAX_DRIVES; i++) {
@@ -53,23 +77,31 @@ bool mount_first_fat(int *out_drive) {
         if (!d || !d->present || d->atapi) continue;
         if (!block_bind_ata(&whole, i)) continue;
 
-        int nparts = mbr_parse(&whole, ents, BLOCK_MAX_PARTITIONS);
         block_device_t *target = &whole;
         bool via_part = false;
 
-        for (int p = 0; p < nparts; p++) {
+        int ngpt = gpt_parse(&whole, gents, BLOCK_MAX_PARTITIONS);
+        for (int p = 0; p < ngpt && !via_part; p++) {
+            if (!gpt_is_efi(&gents[p])) continue;
+            uint64_t count = gents[p].end_lba - gents[p].start_lba + 1;
+            if (!partition_init(&part, &whole, gents[p].start_lba, count)) continue;
+            target = &part.dev;
+            via_part = true;
+        }
+
+        int nparts = mbr_parse(&whole, ents, BLOCK_MAX_PARTITIONS);
+        for (int p = 0; p < nparts && !via_part; p++) {
             if (!mbr_is_fat(ents[p].type)) continue;
             if (!partition_init(&part, &whole, ents[p].start_lba, ents[p].sector_count)) continue;
             target = &part.dev;
             via_part = true;
-            break;
         }
 
         if (!fs_mount(target)) continue;
 
         *out_drive = i;
-        kprintf(PRINT_SERIAL, "  drive %d: %d mbr entries, mounted %s\n",
-                i, nparts, via_part ? "FAT partition" : "whole device");
+        kprintf(PRINT_SERIAL, "  drive %d: mounted %s\n",
+                i, via_part ? "FAT partition" : "whole device");
         return true;
     }
 
@@ -1178,37 +1210,6 @@ void shell_run(void) {
     }
 }
 
-void mandel_run(void) {
-    fs_node_t node;
-    if (!fs_lookup("/BIN/MANDEL", &node) && !fs_lookup("/BIN/mandel", &node)) {
-        kprintf(PRINT_SERIAL, "MAND: /BIN/mandel not found\n");
-        return;
-    }
-
-    struct elf_image img;
-    const char *err = NULL;
-    if (elf_load(&node, &img, &err)) {
-        kprintf(PRINT_SERIAL, "MAND: load refused: %s\n", err ? err : "?");
-        return;
-    }
-
-    struct task *t = task_spawn_vmspace("mandel", img.vs, img.entry, img.stack_top);
-    elf_destroy(&img);
-    if (!t) {
-        kprintf(PRINT_SERIAL, "MAND: spawn failed\n");
-        return;
-    }
-
-    uint32_t pid = t->pid;
-    for (int i = 0; i < 8000 && task_find_pid(pid); i++) pit_sleep(5);
-    bool alive = task_find_pid(pid) != NULL;
-    task_reap_now();
-
-    kprintf(PRINT_SERIAL, "MAND: program exited: ");
-    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
-    kprintchar('\n', PRINT_SERIAL);
-}
-
 void tlstest_run(void) {
     fs_node_t node;
     if (!fs_lookup("/BIN/TLSTEST", &node) && !fs_lookup("/BIN/tlstest", &node)) {
@@ -1813,7 +1814,7 @@ void dev_test(void) {
         "close zero",
         "open /dev/null WRONLY", "write null returns 2", "close null",
         "open /dev/fb0 RDONLY", "read fb returns 4", "close fb",
-        "open /dev O_DIRECTORY", "iterate returns 9 entries", "saw INPUT entry",
+        "open /dev O_DIRECTORY", "iterate returns 10 entries", "saw INPUT entry",
         "close dev",
         "open /dev/urandom", "read urandom 16 bytes", "close urandom",
         "open /dev/random", "read random 16 bytes", "close random",

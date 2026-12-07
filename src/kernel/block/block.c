@@ -137,6 +137,90 @@ bool mbr_is_fat(uint8_t type) {
     }
 }
 
+static uint32_t rd32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t rd64le(const uint8_t *p) {
+    return (uint64_t)rd32le(p) | ((uint64_t)rd32le(p + 4) << 32);
+}
+
+static const uint8_t GPT_GUID_LINUX[16] = {
+    0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,
+    0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
+};
+
+static const uint8_t GPT_GUID_EFI[16] = {
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
+};
+
+static bool guid_eq(const uint8_t *a, const uint8_t *b) {
+    for (int i = 0; i < 16; i++) if (a[i] != b[i]) return false;
+    return true;
+}
+
+static bool guid_is_zero(const uint8_t *a) {
+    for (int i = 0; i < 16; i++) if (a[i]) return false;
+    return true;
+}
+
+int gpt_parse(block_device_t *dev, gpt_entry_t *out, int max) {
+    if (!dev || !out || max <= 0) return 0;
+    if (dev->sector_size < 512) return 0;
+
+    uint8_t hdr[512];
+    if (!block_read(dev, 1, 1, hdr)) return 0;
+    if (hdr[0] != 'E' || hdr[1] != 'F' || hdr[2] != 'I' ||
+        hdr[3] != ' ' || hdr[4] != 'P' || hdr[5] != 'A' ||
+        hdr[6] != 'R' || hdr[7] != 'T') return 0;
+
+    uint32_t entry_size = rd32le(hdr + 0x54);
+    uint32_t entry_count = rd32le(hdr + 0x50);
+    uint64_t entries_lba = rd64le(hdr + 0x48);
+    if (entry_size < 128 || entry_size > 4096) return 0;
+    if (entry_count == 0 || entry_count > 1024) return 0;
+    if (entries_lba == 0 || entries_lba >= dev->sector_count) return 0;
+
+    uint32_t per_sector = dev->sector_size / entry_size;
+    if (per_sector == 0) return 0;
+
+    uint8_t sec[4096];
+    uint32_t sector_bytes = dev->sector_size;
+    if (sector_bytes > sizeof sec) sector_bytes = sizeof sec;
+
+    int found = 0;
+    uint32_t idx = 0;
+    while (idx < entry_count && found < max) {
+        uint64_t lba = entries_lba + idx / per_sector;
+        if (!block_read(dev, lba, 1, sec)) break;
+        uint32_t within = idx % per_sector;
+        for (uint32_t k = within; k < per_sector && idx < entry_count && found < max; k++, idx++) {
+            const uint8_t *e = sec + k * entry_size;
+            if (guid_is_zero(e)) continue;
+            uint64_t start = rd64le(e + 0x20);
+            uint64_t end = rd64le(e + 0x28);
+            if (end < start) continue;
+            if (start >= dev->sector_count) continue;
+            if (end >= dev->sector_count) end = dev->sector_count - 1;
+            for (int i = 0; i < 16; i++) out[found].type_guid[i] = e[i];
+            out[found].start_lba = start;
+            out[found].end_lba = end;
+            found++;
+        }
+    }
+    return found;
+}
+
+bool gpt_is_linux(const gpt_entry_t *e) {
+    return e && guid_eq(e->type_guid, GPT_GUID_LINUX);
+}
+
+bool gpt_is_efi(const gpt_entry_t *e) {
+    return e && guid_eq(e->type_guid, GPT_GUID_EFI);
+}
+
 int mbr_parse(block_device_t *dev, mbr_entry_t *out, int max) {
     if (!dev || !out || max <= 0) return 0;
     if (dev->sector_size < 512) return 0;

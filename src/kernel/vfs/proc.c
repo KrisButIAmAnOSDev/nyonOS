@@ -132,6 +132,7 @@ static void proc_fill(fs_node_t *out, const char *name, bool is_dir, uint32_t ki
     out->mode = is_dir ? 0755 : 0444;
     out->uid = 0;
     out->gid = 0;
+    out->mode_valid = true;
 }
 
 static uint32_t proc_dir_kind(const fs_node_t *node) {

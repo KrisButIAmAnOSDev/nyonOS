@@ -4,6 +4,7 @@
 #include <string.h>
 #include <errno.h>
 
+
 static long memfree_kb(void);
 
 int main(void) {
@@ -14,20 +15,22 @@ int main(void) {
     if (p == MAP_FAILED) { printf("DEMAND: mmap failed errno=%d\n", errno); return 1; }
     long after_map = memfree_kb();
 
-    memset(p, 0xAB, 4096);
-    long after_one = memfree_kb();
+    memset(p, 0xAB, 4096 * 8);
+    long after_touch = memfree_kb();
 
-    ((volatile char *)p)[len - 1] = 0x5A;
-    long after_last = memfree_kb();
+    int pr = posix_madvise(p, 4096 * 8, POSIX_MADV_DONTNEED);
+    printf("DEMAND: posix_madvise=%d errno=%d\n", pr, errno);
+    long after_dontneed = memfree_kb();
 
-    printf("DEMAND: map=%p freed before=%ld after_map=%ld after_1page=%ld after_lastpage=%ld\n",
-           p, before, after_map, after_one, after_last);
-    printf("DEMAND: first=%x last=%x\n",
-           (unsigned)((unsigned char *)p)[0], (unsigned)((volatile char *)p)[len-1]);
+    unsigned first = (unsigned)((volatile unsigned char *)p)[0];
+    printf("DEMAND: map=%p before=%ld after_map=%ld after_touch=%ld after_dontneed=%ld\n",
+           p, before, after_map, after_touch, after_dontneed);
+    printf("DEMAND: first_after_dontneed=%x %s\n", first,
+           first == 0 ? "PASSED" : "FAILED");
 
     munmap(p, len);
     printf("DEMAND: done\n");
-    return 0;
+    return first == 0 ? 0 : 1;
 }
 
 static long memfree_kb(void) {

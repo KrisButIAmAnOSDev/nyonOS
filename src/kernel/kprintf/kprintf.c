@@ -4,11 +4,36 @@
 #include "drivers/serial/serial.h"
 #include "graphics/video/video.h"
 #include "kernel/sync/preempt.h"
+#include "kernel/mm/pmm/pmm.h"
+#include "kernel/mm/vmm/vmm.h"
+#include "kernel/mm/vmm/vmspace.h"
+#include "kernel/multitask/task.h"
 
 #define GLYPH_W 8
 #define GLYPH_H 16
 
 static volatile uint32_t *fb;
+static volatile uint32_t *front_fb;
+static volatile uint32_t *back_fb;
+static paddr_t back_phys;
+static size_t back_pages;
+static bool back_enabled;
+static bool dirty_rows[128];
+static uint32_t gfx_owner;
+static bool gfx_mode;
+
+#define MAX_SCREENS 4
+struct screen_slot {
+    bool used;
+    uint32_t owner;
+    paddr_t phys;
+    size_t pages;
+    vaddr_t vaddr;
+    uint32_t w, h;
+    bool front;
+};
+static struct screen_slot screens[MAX_SCREENS];
+static uint32_t active_screen;
 static uint32_t fb_w, fb_h, fb_stride, cur_x, cur_y, home_x;
 static uint32_t cur_fg = COLOR_WHITE;
 static uint32_t cur_bg = COLOR_BLACK;
@@ -31,6 +56,16 @@ static uint8_t last_print;
 void kprintf_attach(volatile uint32_t *framebuffer, uint32_t width, uint32_t height,
                     uint32_t stride) {
     fb = framebuffer;
+    front_fb = framebuffer;
+    back_fb = NULL;
+    back_enabled = false;
+    back_phys = 0;
+    back_pages = 0;
+    gfx_owner = 0;
+    gfx_mode = false;
+    memset(screens, 0, sizeof screens);
+    active_screen = 0;
+    memset(dirty_rows, 0, sizeof dirty_rows);
     fb_w = width;
     fb_h = height;
     fb_stride = stride ? stride : width;
@@ -46,6 +81,189 @@ void kprintf_attach(volatile uint32_t *framebuffer, uint32_t width, uint32_t hei
     cur_reverse = false;
     last_print = ' ';
     kprintf_home(0, 0);
+}
+
+void kprintf_enable_backbuffer(void) {
+    if (back_enabled || !front_fb || !fb_stride || !fb_h) return;
+    size_t bytes = (size_t)fb_stride * fb_h * 4;
+    back_pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (!pmm_alloc(&back_phys, back_pages)) return;
+    back_fb = (volatile uint32_t *)(vmm_hhdm_offset + back_phys);
+    memcpy((void *)back_fb, (const void *)front_fb, bytes);
+    fb = back_fb;
+    back_enabled = true;
+    kprintf(PRINT_SERIAL, "KPRINTF: back buffer at %x (%zu pages)\n", (uint32_t)back_phys, back_pages);
+    for (uint32_t r = 0; r < term_rows; r++) dirty_rows[r] = true;
+    kprintf_flush();
+}
+
+void kprintf_flush(void) {
+    if (!back_enabled || gfx_mode) return;
+    uint32_t row_pixels = GLYPH_H * fb_stride;
+    for (uint32_t r = 0; r < term_rows; r++) {
+        if (!dirty_rows[r]) continue;
+        uint32_t off = r * row_pixels;
+        memcpy((void *)&front_fb[off], (const void *)&back_fb[off], row_pixels * 4);
+        dirty_rows[r] = false;
+    }
+}
+
+bool gfx_claim(uint32_t pid) {
+    if (!pid) return false;
+    if (gfx_owner && gfx_owner != pid) return false;
+    if (!gfx_owner) {
+        kprintf_flush();
+        gfx_owner = pid;
+        gfx_mode = true;
+        kprintf(PRINT_SERIAL, "gfx ON pid=%u\n", pid);
+    }
+    return true;
+}
+
+void gfx_release(uint32_t pid) {
+    if (gfx_owner != pid) return;
+    kprintf(PRINT_SERIAL, "gfx OFF pid=%u\n", pid);
+    gfx_owner = 0;
+    gfx_mode = false;
+    if (back_enabled && front_fb && back_fb)
+        memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
+}
+
+bool gfx_active(void) { return gfx_mode; }
+uint32_t gfx_owner_pid(void) { return gfx_owner; }
+void gfx_get_mode(uint32_t *mode) { if (mode) *mode = gfx_mode ? 1 : 0; }
+
+int screen_create(uint32_t pid, uint32_t w, uint32_t h, struct fb_screen_create *out) {
+    struct task *t = task_find_pid(pid);
+    if (!t || !t->vs || !w || !h || !out) return -1;
+    for (int i = 1; i < MAX_SCREENS; i++) {
+        if (screens[i].used && screens[i].owner == pid) return -1;
+    }
+    int slot = -1;
+    for (int i = 1; i < MAX_SCREENS; i++) if (!screens[i].used) { slot = i; break; }
+    if (slot < 0) return -1;
+
+    size_t bytes = (size_t)w * h * 4;
+    size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    paddr_t phys = 0;
+    if (!pmm_alloc(&phys, pages)) return -1;
+
+    screens[slot].used = true;
+    screens[slot].owner = pid;
+    screens[slot].phys = phys;
+    screens[slot].pages = pages;
+    screens[slot].w = w;
+    screens[slot].h = h;
+    screens[slot].front = false;
+
+    vaddr_t base = 0;
+    if (!vm_find_free(t->vs, 0x10000000, 0x40000000, pages * PAGE_SIZE, &base) ||
+        vm_region_add(t->vs, base, base + pages * PAGE_SIZE, VM_PROT_READ | VM_PROT_WRITE,
+                      VM_BACKING_PHYS) != 0 ||
+        !vm_map_phys(t->vs, base, phys, pages, VM_PROT_READ | VM_PROT_WRITE)) {
+        pmm_free(phys, pages);
+        memset(&screens[slot], 0, sizeof screens[slot]);
+        return -1;
+    }
+    screens[slot].vaddr = base;
+
+    out->w = w; out->h = h;
+    out->phys = base; out->size = bytes; out->id = (uint32_t)slot;
+
+    if (!gfx_owner) {
+        kprintf_flush();
+        return screen_switch_global((uint32_t)slot);
+    }
+    return 0;
+}
+
+int screen_present(uint32_t pid, uint32_t id, struct fb_rect *rect) {
+    if (id == 0 || id >= MAX_SCREENS) return -1;
+    struct screen_slot *s = &screens[id];
+    if (!s->used || s->owner != pid) return -1;
+    if (!s->front || !front_fb) return 0;
+    uint32_t x = rect->x, y = rect->y, w = rect->w, h = rect->h;
+    if (x >= s->w || y >= s->h) return -1;
+    if (w > s->w - x) w = s->w - x;
+    if (h > s->h - y) h = s->h - y;
+    uint32_t *src = (uint32_t *)(vmm_hhdm_offset + s->phys);
+    for (uint32_t row = 0; row < h; row++) {
+        uint32_t dy = y + row;
+        if (dy >= fb_h) break;
+        uint32_t dx = x;
+        uint32_t n = w;
+        if (dx >= fb_w) break;
+        if (n > fb_w - dx) n = fb_w - dx;
+        memcpy((void *)&front_fb[dy * fb_stride + dx], (const void *)&src[row * s->w + x], n * 4);
+    }
+    return 0;
+}
+
+void screen_release(uint32_t pid) {
+    for (int i = 1; i < MAX_SCREENS; i++) {
+        if (!screens[i].used || screens[i].owner != pid) continue;
+        bool was_active = (active_screen == (uint32_t)i);
+        struct task *t = task_find_pid(pid);
+        if (t && t->vs && screens[i].vaddr) {
+            vm_free_range(t->vs, screens[i].vaddr, screens[i].vaddr + screens[i].pages * PAGE_SIZE);
+            vm_region_remove(t->vs, screens[i].vaddr, screens[i].vaddr + screens[i].pages * PAGE_SIZE);
+        }
+        if (screens[i].phys) pmm_free(screens[i].phys, screens[i].pages);
+        memset(&screens[i], 0, sizeof screens[i]);
+        if (was_active) {
+            active_screen = 0;
+            gfx_mode = false;
+            gfx_owner = 0;
+            if (back_enabled && front_fb && back_fb)
+                memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
+            kprintf(PRINT_SERIAL, "screen: console (released)\n");
+        }
+    }
+    if (gfx_owner == pid && active_screen == 0) {
+        gfx_owner = 0;
+        gfx_mode = false;
+        kprintf(PRINT_SERIAL, "gfx OFF pid=%u\n", pid);
+        for (int i = 1; i < MAX_SCREENS; i++) {
+            if (screens[i].used && screens[i].front) {
+                gfx_owner = screens[i].owner;
+                gfx_mode = true;
+                break;
+            }
+        }
+        if (!gfx_owner && back_enabled && front_fb && back_fb)
+            memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
+    }
+}
+
+int screen_switch_global(uint32_t id) {
+    if (id >= MAX_SCREENS) return -1;
+    if (id != 0 && !screens[id].used) return -1;
+    if (active_screen == id) return 0;
+
+    for (int i = 1; i < MAX_SCREENS; i++) screens[i].front = false;
+    active_screen = id;
+    if (id == 0) {
+        gfx_mode = false;
+        gfx_owner = 0;
+        if (back_enabled && front_fb && back_fb)
+            memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
+        kprintf(PRINT_SERIAL, "screen: console\n");
+    } else {
+        screens[id].front = true;
+        gfx_mode = true;
+        gfx_owner = screens[id].owner;
+        kprintf(PRINT_SERIAL, "screen: %u pid=%u\n", id, screens[id].owner);
+    }
+    return 0;
+}
+
+uint32_t screen_active_id(void) { return active_screen; }
+
+int screen_switch(uint32_t pid, uint32_t id) {
+    if (id == 0 || id >= MAX_SCREENS) return -1;
+    struct screen_slot *s = &screens[id];
+    if (!s->used || s->owner != pid) return -1;
+    return screen_switch_global(id);
 }
 
 void kprintf_home(uint32_t x, uint32_t y) {
@@ -69,6 +287,7 @@ void kprintf_clear(void) {
             fb[y * fb_stride + x] = 0x000000;
         }
     }
+    for (uint32_t r = 0; r < term_rows; r++) dirty_rows[r] = true;
 }
 
 static uint32_t ansi_color(uint32_t idx) {
@@ -122,6 +341,7 @@ static void draw_cell(uint32_t col, uint32_t row, uint8_t c,
     cell_fg[idx] = fg;
     cell_bg[idx] = bg;
     draw_char(fb, c, col * GLYPH_W, row * GLYPH_H, fg, bg, fb_stride, fb_h);
+    if (row < 128) dirty_rows[row] = true;
 }
 
 static void vt_scroll_region(void) {
@@ -129,13 +349,15 @@ static void vt_scroll_region(void) {
     uint32_t top = scroll_top;
     uint32_t bot = (scroll_bot == UINT32_MAX) ? (term_rows - 1) : scroll_bot;
     if (top >= bot) return;
-    for (uint32_t row = top; row < bot; row++) {
-        memcpy(&cell_ch[row * 256], &cell_ch[(row + 1) * 256], 256);
-        memcpy(&cell_fg[row * 256], &cell_fg[(row + 1) * 256], 256 * sizeof(uint32_t));
-        memcpy(&cell_bg[row * 256], &cell_bg[(row + 1) * 256], 256 * sizeof(uint32_t));
-        memcpy((void *)&fb[(row * GLYPH_H) * fb_stride],
-               (const void *)&fb[((row + 1) * GLYPH_H) * fb_stride],
-               GLYPH_H * fb_stride * sizeof(fb[0]));
+    uint32_t count = bot - top;
+    if (count) {
+        memmove(&cell_ch[top * 256], &cell_ch[(top + 1) * 256], count * 256);
+        memmove(&cell_fg[top * 256], &cell_fg[(top + 1) * 256], count * 256 * sizeof(uint32_t));
+        memmove(&cell_bg[top * 256], &cell_bg[(top + 1) * 256], count * 256 * sizeof(uint32_t));
+        memmove((void *)&fb[(top * GLYPH_H) * fb_stride],
+                (const void *)&fb[((top + 1) * GLYPH_H) * fb_stride],
+                count * GLYPH_H * fb_stride * sizeof(fb[0]));
+        for (uint32_t row = top; row < bot; row++) if (row < 128) dirty_rows[row] = true;
     }
     for (uint32_t col = 0; col < term_cols; col++)
         draw_cell(col, bot, ' ', cur_fg, cur_bg);

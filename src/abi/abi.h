@@ -85,6 +85,14 @@ struct sys_fb {
     uint32_t width;
     uint32_t height;
     uint32_t pitch;
+    uint8_t red_size;
+    uint8_t red_shift;
+    uint8_t green_size;
+    uint8_t green_shift;
+    uint8_t blue_size;
+    uint8_t blue_shift;
+    uint8_t reserved_size;
+    uint8_t reserved_shift;
 };
 #define ABI_EBADTYPE (-91)
 

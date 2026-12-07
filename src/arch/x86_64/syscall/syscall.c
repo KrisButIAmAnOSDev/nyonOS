@@ -26,6 +26,8 @@
 #include "arch/x86_64/pit/pit.h"
 #include "arch/x86_64/rtc/rtc.h"
 #include "arch/x86_64/syscall/syscall_msr.h"
+#include "kernel/net/socket.h"
+#include "kernel/net/net.h"
 
 extern void isr_stub_syscall(void);
 
@@ -396,6 +398,13 @@ static int64_t sys_execve(uintptr_t path, uintptr_t uargv, uintptr_t uenvp) {
         return SYS_ENOEXEC;
     }
 
+    bool setuid_bit = (node.mode & 04000) != 0;
+    bool setgid_bit = (node.mode & 02000) != 0;
+    uint32_t new_uid = node.uid;
+    uint32_t new_gid = node.gid;
+    uint32_t saved_uid = t->uid, saved_euid = t->euid, saved_suid = t->suid;
+    uint32_t saved_gid = t->gid, saved_egid = t->egid, saved_sgid = t->sgid;
+
     struct elf_image img;
     const char *err = NULL;
     if (elf_load_env(&node, &img, &err, (const char **)argv, argc,
@@ -421,6 +430,12 @@ static int64_t sys_execve(uintptr_t path, uintptr_t uargv, uintptr_t uenvp) {
     t->user_code_base = 0;
     t->user_code_pages = 0;
     t->fs_base = 0;
+    if (setuid_bit || setgid_bit) {
+        t->suid = saved_euid;
+        t->sgid = saved_egid;
+        if (setuid_bit) t->euid = new_uid;
+        if (setgid_bit) t->egid = new_gid;
+    }
     for (int s = 1; s < 65; s++) {
         if (t->sig_act_handler[s] != ABI_SIG_IGN)
             t->sig_act_handler[s] = ABI_SIG_DFL;
@@ -552,7 +567,33 @@ static int copy_path_resolved(uintptr_t up, char *out, size_t out_max) {
     struct task *t = task_current();
     if (!t) return ABI_EINVAL;
     if (!path_join(t, raw, out, out_max)) return ABI_ENAMETOOLONG;
-    return 0;
+    if (!strncasecmp(out, "/proc/", 6) || !strcasecmp(out, "/proc"))
+        return 0;
+
+    for (int depth = 0; depth < 8; depth++) {
+        fs_node_t node;
+        if (!fs_lookup(out, &node)) return 0;
+        if (!(node.attr & FS_ATTR_SYMLINK)) return 0;
+        char target[512];
+        int r = fs_readlink(out, target, sizeof target);
+        if (r < 0) return r;
+        target[r] = 0;
+        if (target[0] == '/') {
+            if (strlen(target) >= out_max) return ABI_ENAMETOOLONG;
+            strcpy(out, target);
+        } else {
+            char dir[FS_PATH_MAX];
+            strncpy(dir, out, sizeof dir - 1);
+            dir[sizeof dir - 1] = 0;
+            char *slash = strrchr(dir, '/');
+            if (slash) slash[1] = 0; else dir[0] = 0;
+            char joined[FS_PATH_MAX];
+            snprintf(joined, sizeof joined, "%s%s", dir, target);
+            if (strlen(joined) >= out_max) return ABI_ENAMETOOLONG;
+            strcpy(out, joined);
+        }
+    }
+    return ABI_ELOOP;
 }
 
 static int64_t sys_chdir(uintptr_t path) {
@@ -768,6 +809,8 @@ static int64_t sys_ttyname(int fd, uintptr_t buf_ptr, uint64_t size) {
 static int64_t sys_yield(void) {
     if (current_frame) current_frame->rax = 0;
     task_yield(current_frame);
+    struct task *t = task_current();
+    if (t && t->sig_terminate) task_exit_code(t->exit_code);
     return 0;
 }
 
@@ -882,7 +925,7 @@ static void fill_stat(struct sys_stat *out, const fs_node_t *n) {
     out->cluster = n->cluster;
     out->attr = n->attr;
     out->is_dir = n->is_dir ? 1 : 0;
-    if (n->mode) {
+    if (n->mode_valid) {
         out->mode = n->mode;
         out->uid = n->uid;
         out->gid = n->gid;
@@ -1049,6 +1092,23 @@ static int64_t sys_mmap_file(uint64_t addr, uint64_t len, unsigned prot,
 static int64_t sys_mmap_ext(uint64_t addr, uint64_t len, unsigned prot, unsigned flags,
                             int fd, int64_t offset) {
     if (fd < 0) return sys_mmap_anon(addr, len, prot, flags);
+
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_TYPE_ANY, 0);
+    if (!o) return SYS_EBADF;
+    bool is_file = (o->type == KOBJ_FILE);
+    bool has_mmap = o->ops && o->ops->mmap;
+    kobject_put(o);
+    if (!is_file && has_mmap) {
+        uint8_t vprot = 0;
+        if (prot & ABI_MMAP_PROT_READ) vprot |= VM_PROT_READ;
+        if (prot & ABI_MMAP_PROT_WRITE) vprot |= VM_PROT_WRITE;
+        uint64_t out = 0;
+        int r = fd_mmap(t, fd, addr, len, vprot, &out);
+        if (r < 0) return r;
+        return (int64_t)out;
+    }
     return sys_mmap_file(addr, len, prot, flags, fd, offset);
 }
 
@@ -1423,6 +1483,11 @@ static int64_t sys_fb_map(uintptr_t out_ptr) {
     struct task *t = task_current();
     if (!t || !in_user()) return SYS_EINVAL;
 
+    {
+        extern bool gfx_claim(uint32_t pid);
+        if (!gfx_claim(t->pid)) return -16;
+    }
+
     struct sys_fb info;
     if (!video_query(&info)) return SYS_ENODEV;
 
@@ -1437,16 +1502,19 @@ static int64_t sys_fb_map(uintptr_t out_ptr) {
     vaddr_t base = 0;
     if (!vm_find_free(t->vs, SYS_MMAP_LO, SYS_MMAP_HI, map_bytes, &base)) {
         preempt_enable();
+        { extern void gfx_release(uint32_t pid); gfx_release(t->pid); }
         return SYS_ENOMEM;
     }
     if (vm_region_add(t->vs, base, base + map_bytes, VM_PROT_READ | VM_PROT_WRITE,
                       VM_BACKING_PHYS) != 0) {
         preempt_enable();
+        { extern void gfx_release(uint32_t pid); gfx_release(t->pid); }
         return SYS_ENOMEM;
     }
     if (!vm_map_phys(t->vs, base, phys_aligned, pages, VM_PROT_READ | VM_PROT_WRITE)) {
         vm_region_remove(t->vs, base, base + map_bytes);
         preempt_enable();
+        { extern void gfx_release(uint32_t pid); gfx_release(t->pid); }
         return SYS_ENOMEM;
     }
     preempt_enable();
@@ -1457,6 +1525,7 @@ static int64_t sys_fb_map(uintptr_t out_ptr) {
         vm_free_range(t->vs, base, base + map_bytes);
         vm_region_remove(t->vs, base, base + map_bytes);
         preempt_enable();
+        { extern void gfx_release(uint32_t pid); gfx_release(t->pid); }
         return SYS_EFAULT;
     }
     return 0;
@@ -1599,6 +1668,163 @@ static int64_t sys_setresid(uint64_t rp, uint64_t ep, uint64_t sp, bool is_gid) 
     return 0;
 }
 
+static int64_t sys_getgroups(int size, uintptr_t list) {
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    int n = (int)t->ngroups;
+    if (size == 0) return n;
+    if (size < n) return SYS_EINVAL;
+    if (!list) return SYS_EFAULT;
+    if (!copyout((void *)list, t->groups, (size_t)n * sizeof(uint32_t))) return SYS_EFAULT;
+    return n;
+}
+
+static int64_t sys_setgroups(int size, uintptr_t list) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (t->euid != 0) return SYS_EPERM;
+    if (size < 0 || size > 16) return SYS_EINVAL;
+    if (size > 0) {
+        if (!list) return SYS_EFAULT;
+        if (!copyin(t->groups, (const void *)list, (size_t)size * sizeof(uint32_t))) return SYS_EFAULT;
+    }
+    t->ngroups = (uint32_t)size;
+    return 0;
+}
+
+static bool parse_sockaddr(const void *uaddr, uint32_t alen, uint32_t *ip, uint16_t *port) {
+    if (!uaddr || alen < 8) return false;
+    uint8_t buf[8];
+    if (!copyin(buf, uaddr, 8)) return false;
+    uint16_t family = (uint16_t)(buf[0] | (buf[1] << 8));
+    if (family != 2) return false;
+    *port = (uint16_t)((buf[2] << 8) | buf[3]);
+    *ip = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) |
+          ((uint32_t)buf[6] << 8) | buf[7];
+    return true;
+}
+
+static int64_t sys_socket(int domain, int type, int protocol) {
+    if (!in_user()) return SYS_EINVAL;
+    return net_socket_create(domain, type, protocol);
+}
+
+static int64_t sys_bind(int fd, uintptr_t addr, uint32_t addrlen) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_SOCKET, FD_RIGHT_WRITE);
+    if (!o) return SYS_EBADF;
+    uint32_t ip; uint16_t port;
+    int r = parse_sockaddr((const void *)addr, addrlen, &ip, &port) ?
+            net_socket_bind(o, ip, port) : SYS_EINVAL;
+    fd_put(o);
+    return r;
+}
+
+static int64_t sys_connect(int fd, uintptr_t addr, uint32_t addrlen) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_SOCKET, FD_RIGHT_WRITE);
+    if (!o) return SYS_EBADF;
+    uint32_t ip; uint16_t port;
+    int r = parse_sockaddr((const void *)addr, addrlen, &ip, &port) ?
+            net_socket_connect(o, ip, port) : SYS_EINVAL;
+    fd_put(o);
+    return r;
+}
+
+static int64_t sys_sendto(int fd, uintptr_t buf, unsigned len, int flags,
+                          uintptr_t addr, uint32_t addrlen) {
+    (void)flags;
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (!buf) return SYS_EFAULT;
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_SOCKET, FD_RIGHT_WRITE);
+    if (!o) return SYS_EBADF;
+    uint8_t kbuf[1600];
+    if (len > sizeof kbuf) { fd_put(o); return SYS_EINVAL; }
+    if (!copyin(kbuf, (const void *)buf, len)) { fd_put(o); return SYS_EFAULT; }
+    uint32_t ip = 0; uint16_t port = 0; bool has = false;
+    if (addr && addrlen) {
+        has = parse_sockaddr((const void *)addr, addrlen, &ip, &port);
+        if (!has) { fd_put(o); return SYS_EINVAL; }
+    }
+    int r = net_socket_sendto(o, kbuf, len, ip, port);
+    fd_put(o);
+    return r;
+}
+
+static int64_t sys_recvfrom(int fd, uintptr_t buf, unsigned len, int flags,
+                            uintptr_t addr, uintptr_t addrlen) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (!buf) return SYS_EFAULT;
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_SOCKET, FD_RIGHT_READ);
+    if (!o) return SYS_EBADF;
+    uint8_t kbuf[1600];
+    if (len > sizeof kbuf) { fd_put(o); return SYS_EINVAL; }
+    uint32_t ip = 0; uint16_t port = 0; bool has = (addr != 0);
+    int r = net_socket_recvfrom(o, kbuf, len, &ip, &port, &has, flags);
+    if (r >= 0) {
+        if (!copyout((void *)buf, kbuf, (uint32_t)r)) { fd_put(o); return SYS_EFAULT; }
+        if (has && addr) {
+            uint8_t sa[16];
+            memset(sa, 0, sizeof sa);
+            sa[0] = 2; sa[1] = 0;
+            sa[2] = (uint8_t)(port >> 8); sa[3] = (uint8_t)port;
+            sa[4] = (uint8_t)(ip >> 24); sa[5] = (uint8_t)(ip >> 16);
+            sa[6] = (uint8_t)(ip >> 8); sa[7] = (uint8_t)ip;
+            if (!copyout((void *)addr, sa, sizeof sa)) { fd_put(o); return SYS_EFAULT; }
+            if (addrlen) {
+                uint32_t al = sizeof sa;
+                copyout((void *)addrlen, &al, sizeof al);
+            }
+        }
+    }
+    fd_put(o);
+    return r;
+}
+
+static int64_t sys_setitimer(int which, uintptr_t newv, uintptr_t oldv) {
+    if (which != 0) return SYS_EINVAL;
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    struct tv { int64_t sec, usec; } vals[2];
+    memset(vals, 0, sizeof vals);
+    if (newv) {
+        if (!copyin(vals, (const void *)newv, sizeof vals)) return SYS_EFAULT;
+        if (vals[0].sec < 0 || vals[0].usec < 0 || vals[1].sec < 0 || vals[1].usec < 0)
+            return SYS_EINVAL;
+    }
+    uint64_t iv = pit_ms_to_ticks((uint64_t)vals[0].sec * 1000 + (uint64_t)vals[0].usec / 1000);
+    uint64_t v = pit_ms_to_ticks((uint64_t)vals[1].sec * 1000 + (uint64_t)vals[1].usec / 1000);
+    if (v == 0) {
+        t->it_active = false;
+    } else {
+        t->it_interval = iv;
+        t->it_deadline = pit_get_ticks() + v;
+        t->it_active = true;
+    }
+    if (oldv) {
+        struct tv old[2];
+        memset(old, 0, sizeof old);
+        copyout((void *)oldv, old, sizeof old);
+    }
+    return 0;
+}
+
+static int64_t sys_net_resolve(uintptr_t name, uintptr_t out, uint32_t timeout) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    char kname[128];
+    if (!copyinstr(kname, (const char *)name, sizeof kname)) return SYS_EFAULT;
+    uint8_t ip[4];
+    int r = net_resolve(kname, ip, timeout ? timeout : 2000);
+    if (r) return r;
+    if (!copyout((void *)out, ip, 4)) return SYS_EFAULT;
+    return 0;
+}
+
 static int64_t sys_setuid(int uid) {
     if (uid < 0) return SYS_EINVAL;
     uint32_t u = (uint32_t)uid;
@@ -1649,6 +1875,21 @@ static int64_t sys_setegid(int gid) {
 
 static int64_t sys_setresuid(uint64_t r, uint64_t e, uint64_t s) { return sys_setresid(r, e, s, false); }
 static int64_t sys_setresgid(uint64_t r, uint64_t e, uint64_t s) { return sys_setresid(r, e, s, true); }
+
+static int64_t sys_madvise(uintptr_t addr, uint64_t len, int advice) {
+    struct task *t = task_current();
+    if (!t || !t->vs || !in_user()) return SYS_EINVAL;
+    if (advice != 4 && advice != 8) return SYS_EINVAL;
+    if (len == 0 || (addr & (PAGE_SIZE - 1))) return SYS_EINVAL;
+
+    size_t pages = (size_t)((len + PAGE_SIZE - 1) / PAGE_SIZE);
+    struct vm_region *r = vm_region_find(t->vs, addr);
+    if (!r || r->backing != VM_BACKING_ANON) return SYS_EINVAL;
+    if (addr < r->start || addr + pages * PAGE_SIZE > r->end) return SYS_EINVAL;
+
+    vm_dontneed(t->vs, addr, pages);
+    return 0;
+}
 
 static int64_t sys_unshare_ns(void) {
     struct task *t = task_current();
@@ -1763,7 +2004,10 @@ static int64_t sys_sleep(unsigned ms) {
     if (ms == 0) return 0;
 
     uint64_t deadline = pit_get_ticks() + pit_ms_to_ticks(ms);
-    while (pit_get_ticks() < deadline) task_wait(NULL, deadline);
+    while (pit_get_ticks() < deadline) {
+        if (task_sig_pending()) return SYS_EINTR;
+        task_wait(NULL, deadline);
+    }
 
     return 0;
 }
@@ -2057,11 +2301,32 @@ static int64_t sys_rename(uintptr_t oldp, uintptr_t newp) {
     return (int64_t)fs_rename(ko, kn);
 }
 
+static int may_chown(struct task *t, const fs_node_t *node, int uid, int gid) {
+    if (!t || !node) return SYS_EINVAL;
+    if (t->euid == 0) return 0;
+    if (uid != -1 && (uint32_t)uid != t->euid) return SYS_EPERM;
+    if (t->euid != node->uid) return SYS_EPERM;
+    if (gid != -1) {
+        bool member = ((uint32_t)gid == t->egid);
+        if (!member)
+            for (uint32_t i = 0; i < t->ngroups; i++)
+                if (t->groups[i] == (uint32_t)gid) { member = true; break; }
+        if (!member) return SYS_EPERM;
+    }
+    return 0;
+}
+
 static int64_t sys_chown(uintptr_t path, int uid, int gid) {
     char kp[256];
     int cp_err = copy_path_resolved(path, kp, sizeof kp);
     if (cp_err < 0) return cp_err;
-    return (int64_t)fs_chown(kp, uid, gid);
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
+    fs_node_t node;
+    if (!fs_lookup(kp, &node)) return SYS_ENOENT;
+    int r = may_chown(t, &node, uid, gid);
+    if (r) return r;
+    return (int64_t)fs_node_chown(&node, uid, gid);
 }
 
 static int64_t sys_fchown(int fd, int uid, int gid) {
@@ -2069,7 +2334,10 @@ static int64_t sys_fchown(int fd, int uid, int gid) {
     if (!t) return SYS_ENOSYS;
     struct kobject *o = fd_get_checked(t, fd, KOBJ_FILE, 0);
     if (!o) return SYS_EBADF;
-    int r = fs_node_chown(((struct file *)o)->node, uid, gid);
+    struct file *f = (struct file *)o;
+    int r = may_chown(t, f->node, uid, gid);
+    if (r) { kobject_put(o); return r; }
+    r = fs_node_chown(f->node, uid, gid);
     kobject_put(o);
     return r;
 }
@@ -2096,13 +2364,24 @@ static int64_t sys_statfs(uintptr_t path, uintptr_t buf) {
     return 0;
 }
 
+static int may_chmod(struct task *t, const fs_node_t *node) {
+    if (!t || !node) return SYS_EINVAL;
+    if (t->euid == 0) return 0;
+    if (t->euid != node->uid) return SYS_EPERM;
+    return 0;
+}
+
 static int64_t sys_chmod(uintptr_t path, unsigned mode) {
     char kpath[256];
     int cp_err = copy_path_resolved(path, kpath, sizeof kpath);
     if (cp_err < 0) return cp_err;
 
+    struct task *t = task_current();
+    if (!t) return SYS_ENOSYS;
     fs_node_t node;
     if (!fs_lookup(kpath, &node)) return SYS_ENOENT;
+    int r = may_chmod(t, &node);
+    if (r) return r;
 
     return (int64_t)fs_node_chattr(&node, mode);
 }
@@ -2321,4 +2600,5 @@ void syscall_dispatch(struct isr_frame *frame) {
             return;
     }
     deliver_signals(dis_t, frame, true);
+    if (dis_t && dis_t->sig_terminate) task_exit_code(dis_t->exit_code);
 }

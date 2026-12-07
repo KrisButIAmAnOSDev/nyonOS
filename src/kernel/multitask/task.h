@@ -55,6 +55,8 @@ struct task {
     uint32_t gid;
     uint32_t egid;
     uint32_t sgid;
+    uint32_t groups[16];
+    uint32_t ngroups;
     uint32_t umask;
     uint32_t pg_idx;
     uint32_t pg_next;
@@ -64,6 +66,9 @@ struct task {
     void *wait_chan;
     uint64_t wake_tick;
     volatile uint64_t wake_gen;
+    uint64_t it_deadline;
+    uint64_t it_interval;
+    bool it_active;
     const char *name;
     struct fd_table fds;
     char cwd[FD_PATH_MAX];
@@ -114,6 +119,7 @@ int task_wait_child(struct task *parent, int32_t want, int32_t *status_out, int3
 int task_futex_wait(void *chan, uintptr_t uaddr, uint32_t expected, uint64_t deadline);
 void task_wake_chan(void *chan);
 void task_tick(uint64_t now);
+void task_itimer_check(uint64_t now);
 bool task_current_blocked(void);
 bool task_sig_pending(void);
 void task_reap_now(void);

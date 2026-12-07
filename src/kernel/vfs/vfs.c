@@ -391,7 +391,37 @@ uint32_t fs_node_read_all(const fs_node_t *node, void *buf, uint32_t max) {
     return want;
 }
 
+static bool path_dirs_searchable(const char *path, struct task *t) {
+    char prefix[FS_PATH_MAX];
+    prefix[0] = '/';
+    size_t n = 1;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *st = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - st);
+        if (!len) continue;
+        bool last = (*p == 0);
+        if (last) break;
+        if (n + len + 2 >= sizeof prefix) return false;
+        if (n > 1) prefix[n++] = '/';
+        memcpy(prefix + n, st, len);
+        n += len;
+        prefix[n] = 0;
+        fs_node_t node;
+        if (!vfs_lookup(prefix, &node)) return false;
+        if (!node.is_dir) return false;
+        if (vfs_permission(&node, 1, t)) return false;
+    }
+    return true;
+}
+
 bool fs_lookup(const char *path, fs_node_t *out) {
+    struct task *t = task_current();
+    if (t && t->euid != 0 && path && path[0] == '/' && !path_dirs_searchable(path, t))
+        return false;
     return vfs_lookup(path, out);
 }
 
@@ -467,14 +497,17 @@ int vfs_permission(const fs_node_t *node, int want, struct task *t) {
     if (!t) return 0;
     if (t->euid == 0) return 0;
 
-    uint32_t mode = node->mode;
+    uint32_t mode = node->mode_valid ? node->mode : (node->is_dir ? 0755 : 0644);
     int bits;
     if (t->euid == node->uid)
         bits = (mode >> 6) & 7;
-    else if (t->egid == node->gid)
-        bits = (mode >> 3) & 7;
-    else
-        bits = mode & 7;
+    else {
+        bool group = (t->egid == node->gid);
+        if (!group)
+            for (uint32_t i = 0; i < t->ngroups; i++)
+                if (t->groups[i] == node->gid) { group = true; break; }
+        bits = group ? (mode >> 3) & 7 : mode & 7;
+    }
 
     if (want & 4 && !(bits & 4)) return ABI_EACCES;
     if (want & 2 && !(bits & 2)) return ABI_EACCES;

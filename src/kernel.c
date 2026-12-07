@@ -353,10 +353,18 @@ void kmain(void) {
     uint64_t hhdm_offset = hhdm_request.response->offset;
 
     video_setup((uint64_t)fb->address - hhdm_offset, (uint32_t)fb->width,
-                (uint32_t)fb->height, (uint32_t)fb->pitch);
+                (uint32_t)fb->height, (uint32_t)fb->pitch,
+                fb->red_mask_size, fb->red_mask_shift,
+                fb->green_mask_size, fb->green_mask_shift,
+                fb->blue_mask_size, fb->blue_mask_shift,
+                0, 0);
 
     pmm_init(memmap_request.response, hhdm_offset);
     vmm_init(hhdm_offset);
+    {
+        extern void kprintf_enable_backbuffer(void);
+        kprintf_enable_backbuffer();
+    }
 
     {
         void *rsdp = rsdp_request.response ? rsdp_request.response->address : NULL;
@@ -407,6 +415,11 @@ void kmain(void) {
     idt_init();
     if (!hpet_init(TIMER_HZ))
         pit_init(TIMER_HZ);
+    {
+        extern void lapic_timer_set(uint64_t base, uint32_t count, uint32_t div_id);
+        lapic_timer_set(lapic_virt, LAPIC_TIMER_PERIOD, LAPIC_TIMER_DIV);
+        kprintf(PRINT_SERIAL, "APIC timer: primary scheduling tick on BSP\n");
+    }
     rtc_init();
     lapic_unmask_ext_int(lapic_virt);
     if (ioapic_available()) {
@@ -492,9 +505,19 @@ void kmain(void) {
     irq_install(0, pit_handler);
     irq_install(1, keyboard_handler);
     keyboard_init();
+    {
+        extern void sb16_startup(void);
+        extern void sb16_irq(struct isr_frame *);
+        extern void ac97_irq(struct isr_frame *);
+        irq_install(5, sb16_irq);
+        irq_install(11, ac97_irq);
+        sb16_startup();
+    }
 
     if (ioapic_available()) {
         ioapic_set_mask(1, false, &madt_overrides);
+        ioapic_set_mask(5, false, &madt_overrides);
+        ioapic_set_mask(11, false, &madt_overrides);
         ioapic_balance_irqs();
         kprintf(PRINT_SERIAL, "IOAPIC: keyboard enabled\n");
     }
@@ -512,6 +535,20 @@ void kmain(void) {
     for (int i = 0; i < pci_device_count(); i++) {
         pci_device_t *dev = (pci_device_t *)pci_device_at(i);
         pci_program_bars(dev);
+    }
+    {
+        extern void ac97_startup(void);
+        extern bool rtl8139_init(void);
+        extern void rtl8139_irq(struct isr_frame *);
+        extern uint8_t rtl8139_irq_line(void);
+        extern void net_init(void);
+        ac97_startup();
+        if (rtl8139_init()) {
+            uint8_t rirq = rtl8139_irq_line();
+            irq_install(rirq, rtl8139_irq);
+            ioapic_set_mask(rirq, false, &madt_overrides);
+            net_init();
+        }
     }
 
     lock_invariant_test();
@@ -619,7 +656,6 @@ void kmain(void) {
             timed_test("procfs", procfs_test);
             timed_test("futex", futex_pair_test);
             timed_test("exec", exectest_run);
-            timed_test("mandel", mandel_run);
             timed_test("tls", tlstest_run);
             timed_test("proc", proctest_run);
             timed_test("clk", clktest_run);

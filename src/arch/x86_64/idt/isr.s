@@ -164,6 +164,7 @@ isr_stub_unexpected:
     jmp isr_common
 
 .global isr_stub_table
+.align 8
 isr_stub_table:
     .quad isr_stub_0
     .quad isr_stub_1

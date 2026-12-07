@@ -530,3 +530,22 @@ index 1bce70b..033c48c 100644
 +#if defined(__linux__) || defined(__nyonos__)
  bool ffGetSmbiosValue(const char* devicesPath, const char* classPath, FFstrbuf* buffer);
  #endif
+diff --git a/src/logo/builtin.c b/src/logo/builtin.c
+index 0000000..1111111 100644
+--- a/src/logo/builtin.c
++++ b/src/logo/builtin.c
+@@ -3066,5 +3066,14 @@ static const FFlogo N[] = {
+         },
+     },
++    {
++        .names = {"nyonos", "nyonOS", "nyon"},
++        .lines = FASTFETCH_DATATEXT_LOGO_NYONOS,
++        .colors = {
++            FF_COLOR_FG_LIGHT_BLACK,
++        },
++        .colorKeys = FF_COLOR_FG_LIGHT_BLACK,
++        .colorTitle = FF_COLOR_FG_WHITE,
++    },
+     // NetBSD
+     {
+         .names = {"netbsd"},

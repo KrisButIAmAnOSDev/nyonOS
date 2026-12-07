@@ -229,8 +229,18 @@ void keyboard_handler(struct isr_frame *frame) {
         return;
     }
     {
+        static bool alt_down, ctrl_down;
         bool down = !(sc & 0x80);
         uint8_t base = sc & 0x7F;
+        if (base == 0x38) { alt_down = down; }
+        if (base == 0x1D) { ctrl_down = down; }
+        if (down && alt_down && base >= 0x3B && base <= 0x3E) {
+            extern int screen_switch_global(uint32_t id);
+            uint32_t target = base - 0x3B;
+            if (ctrl_down && target == 0) target = 0;
+            screen_switch_global(target);
+            return;
+        }
         uint16_t code = 0;
         if (input_e0) {
             input_e0 = false;
@@ -259,6 +269,19 @@ void keyboard_handler(struct isr_frame *frame) {
 
     int csig = tty_cc_signal(c);
     if (csig) {
+        extern uint32_t gfx_owner_pid(void);
+        extern uint32_t screen_active_id(void);
+        if (screen_active_id()) {
+            extern struct task *task_find_pid(uint32_t pid);
+            extern void task_sig_check(struct task *t, struct isr_frame *frame);
+            struct task *gfx = task_find_pid(gfx_owner_pid());
+            if (gfx) {
+                gfx->exit_code = 128 + csig;
+                gfx->sig_terminate = true;
+                gfx->blocked = false;
+            }
+            return;
+        }
         uint32_t pg = tty_fg();
         if (!pg) pg = keyboard_owner();
         if (pg) task_kill_pgrp(pg, csig);
@@ -272,6 +295,10 @@ void keyboard_handler(struct isr_frame *frame) {
 }
 
 static void keyboard_deliver(char c) {
+    {
+        extern bool gfx_active(void);
+        if (gfx_active()) return;
+    }
     char echo_c = 0;
     int r = tty_canon_input((uint8_t)c, &echo_c);
 

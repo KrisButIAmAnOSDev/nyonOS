@@ -77,5 +77,10 @@ int pci_device_count(void);
 const pci_device_t *pci_device_at(int index);
 const pci_device_t *pci_find(uint16_t vendor, uint16_t device);
 const pci_device_t *pci_find_class(uint8_t class_code, uint8_t subclass);
+void pci_enable_busmaster(pci_device_t *dev);
+uint16_t pci_config_read16(const pci_device_t *dev, uint8_t off);
+void pci_config_write16(const pci_device_t *dev, uint8_t off, uint16_t val);
+uint8_t pci_config_read8(const pci_device_t *dev, uint8_t off);
+void pci_config_write8(const pci_device_t *dev, uint8_t off, uint8_t val);
 
 #endif

@@ -135,6 +135,10 @@ static void dump_task(void) {
 }
 
 void panic_dump_regs(struct panic_context* ctx) {
+    {
+        extern void kprintf_flush(void);
+        kprintf_flush();
+    }
     struct isr_frame* f = &ctx->frame;
     struct limine_framebuffer* fb_ptr = framebuffer_request.response ? framebuffer_request.response->framebuffers[0] : NULL;
     volatile uint32_t* fb = fb_ptr ? (volatile uint32_t*)fb_ptr->address : NULL;

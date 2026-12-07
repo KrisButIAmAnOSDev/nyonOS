@@ -601,6 +601,8 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
     t->gid = parent->gid;
     t->egid = parent->egid;
     t->sgid = parent->sgid;
+    memcpy(t->groups, parent->groups, sizeof t->groups);
+    t->ngroups = parent->ngroups;
     t->umask = parent->umask;
     /* group inherited above */
     t->name = name;
@@ -791,6 +793,8 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     t->gid = parent->gid;
     t->egid = parent->egid;
     t->sgid = parent->sgid;
+    memcpy(t->groups, parent->groups, sizeof t->groups);
+    t->ngroups = parent->ngroups;
     t->umask = parent->umask;
     /* group inherited above */
     t->name = name;
@@ -989,6 +993,8 @@ void task_init_creds(struct task *t) {
     if (!t) return;
     t->uid = t->euid = t->suid = 0;
     t->gid = t->egid = t->sgid = 0;
+    memset(t->groups, 0, sizeof t->groups);
+    t->ngroups = 0;
     t->umask = 022;
 }
 
@@ -1106,9 +1112,12 @@ static void task_switch_to(struct isr_frame *frame, bool force_away) {
     if (tasks[current_slot()].frame)
         task_sig_check(&tasks[current_slot()], tasks[current_slot()].frame);
 
+    bool must_terminate = tasks[current_slot()].sig_terminate;
+    uint64_t term_code = tasks[current_slot()].exit_code;
     lock_release(LOCK_SCHED, &sched_lock);
 
     set_in_scheduler(false);
+    if (must_terminate) task_exit_code(term_code);
     task_resume(tasks[current_slot()].frame);
 }
 
@@ -1129,6 +1138,13 @@ bool task_is_idle_current(uint32_t cpu) {
 void smp_resched_handler(struct isr_frame *frame) {
     cpu_self()->resched_count++;
     if (cpu_self()->lapic_base) lapic_eoi(cpu_self()->lapic_base);
+
+    extern uint64_t pit_get_ticks(void);
+    extern void task_tick(uint64_t now);
+    extern void timerfd_tick(uint64_t now);
+    uint64_t now = pit_get_ticks();
+    task_tick(now);
+    timerfd_tick(now);
 
     if (preempt_count() != 0) {
         if (cpu_self()->lapic_base)
@@ -1440,6 +1456,16 @@ int task_futex_wait(void *chan, uintptr_t uaddr, uint32_t expected, uint64_t dea
 
     if (rflags & TASK_RFLAGS_IF) __asm__ volatile("sti" ::: "memory");
     return timed_out ? -110 : 0;
+}
+
+void task_itimer_check(uint64_t now) {
+    for (size_t i = 1; i < TASK_MAX; i++) {
+        struct task *t = &tasks[i];
+        if (!t->in_use || !t->it_active || now < t->it_deadline) continue;
+        task_signal_post(t, 14);
+        if (t->it_interval) t->it_deadline = now + t->it_interval;
+        else t->it_active = false;
+    }
 }
 
 void task_tick(uint64_t now) {

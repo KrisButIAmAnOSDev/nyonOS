@@ -43,6 +43,7 @@ typedef struct {
     uint32_t mode;
     uint32_t uid;
     uint32_t gid;
+    bool mode_valid;
 } fs_node_t;
 
 typedef struct {
@@ -149,5 +150,6 @@ const struct fs_ops *devfs_ops(void);
 #define DEVFS_DEV_TTY 7
 #define DEVFS_DEV_RANDOM 8
 #define DEVFS_DEV_URANDOM 9
+#define DEVFS_DEV_PCM0   10
 
 #endif

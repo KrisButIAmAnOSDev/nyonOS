@@ -5,12 +5,19 @@ static uint64_t video_phys;
 static uint32_t video_width;
 static uint32_t video_height;
 static uint32_t video_pitch;
+static uint8_t video_rs, video_rsh, video_gs, video_gsh, video_bs, video_bsh, video_as, video_ash;
 
-void video_setup(uint64_t phys, uint32_t width, uint32_t height, uint32_t pitch) {
+void video_setup(uint64_t phys, uint32_t width, uint32_t height, uint32_t pitch,
+                  uint8_t rs, uint8_t rsh, uint8_t gs, uint8_t gsh,
+                  uint8_t bs, uint8_t bsh, uint8_t as, uint8_t ash) {
     video_phys = phys;
     video_width = width;
     video_height = height;
     video_pitch = pitch;
+    video_rs = rs; video_rsh = rsh;
+    video_gs = gs; video_gsh = gsh;
+    video_bs = bs; video_bsh = bsh;
+    video_as = as; video_ash = ash;
 }
 
 bool video_query(struct sys_fb *out) {
@@ -19,6 +26,14 @@ bool video_query(struct sys_fb *out) {
     out->width = video_width;
     out->height = video_height;
     out->pitch = video_pitch;
+    out->red_size = video_rs;
+    out->red_shift = video_rsh;
+    out->green_size = video_gs;
+    out->green_shift = video_gsh;
+    out->blue_size = video_bs;
+    out->blue_shift = video_bsh;
+    out->reserved_size = video_as;
+    out->reserved_shift = video_ash;
     return true;
 }
 

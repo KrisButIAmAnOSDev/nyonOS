@@ -8,30 +8,31 @@ int toupper(int c);
 #pragma GCC optimize("no-tree-loop-distribute-patterns")
 
 void *memcpy(void *dest, const void *src, size_t n) {
-    unsigned char *d = dest;
-    const unsigned char *s = src;
-    while (n--) *d++ = *s++;
-    return dest;
+    void *ret = dest;
+    void *s = (void *)src;
+    __asm__ volatile("cld; rep movsb" : "+D"(dest), "+S"(s), "+c"(n) : : "memory");
+    return ret;
 }
 
 void *memmove(void *dest, const void *src, size_t n) {
-    unsigned char *d = dest;
-    const unsigned char *s = src;
-    if (d < s) {
-        while (n--) *d++ = *s++;
-    } else if (d > s) {
-        d += n;
-        s += n;
-        while (n--) *--d = *--s;
+    void *ret = dest;
+    if (!n) return ret;
+    void *s = (void *)src;
+    if (dest < s) {
+        __asm__ volatile("cld; rep movsb" : "+D"(dest), "+S"(s), "+c"(n) : : "memory");
+    } else if (dest > s) {
+        dest = (unsigned char *)dest + n - 1;
+        s = (unsigned char *)s + n - 1;
+        __asm__ volatile("std; rep movsb; cld" : "+D"(dest), "+S"(s), "+c"(n) : : "memory");
     }
-    return dest;
+    return ret;
 }
 
 void *memset(void *dest, int c, size_t n) {
-    unsigned char *d = dest;
+    void *ret = dest;
     unsigned char v = (unsigned char)c;
-    while (n--) *d++ = v;
-    return dest;
+    __asm__ volatile("cld; rep stosb" : "+D"(dest), "+c"(n) : "a"(v) : "memory");
+    return ret;
 }
 
 void *memchr(const void *s, int c, size_t n) {

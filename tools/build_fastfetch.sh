@@ -36,6 +36,10 @@ if [ ! -f "$SRC/.nyonos-patched" ]; then
     touch "$SRC/.nyonos-patched"
 fi
 
+if [ -f "$HERE/nyonos.txt" ]; then
+    cp "$HERE/nyonos.txt" "$SRC/src/logo/ascii/nyonos.txt"
+fi
+
 if [ ! -f "$BIN" ] || [ "$PATCH" -nt "$BIN" ]; then
     export PATH="$TOOLCHAIN/bin:$PATH"
     rm -rf "$SRC/build"

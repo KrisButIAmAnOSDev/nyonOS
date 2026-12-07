@@ -9,6 +9,7 @@
 #include "arch/x86_64/cpu/cpu.h"
 #include "arch/x86_64/rtc/rtc.h"
 #include "abi/abi.h"
+#include "kernel/multitask/task.h"
 
 #define EXT2_SUPER_OFFSET 1024
 #define EXT2_MAGIC        0xEF53
@@ -672,10 +673,11 @@ static void e2_fill_node(fs_node_t *out, uint32_t ino, const uint8_t *inode,
     out->mode = mode & 07777u;
     out->uid = rd16(inode + 2);
     out->gid = rd16(inode + 24);
+    out->mode_valid = true;
 }
 
 static bool e2_node_from_inode(uint32_t ino, const char *name, fs_node_t *out) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(ino, inode)) return false;
     e2_fill_node(out, ino, inode, name);
@@ -686,7 +688,7 @@ typedef bool (*e2_dir_cb)(void *ctx, uint32_t ino, uint8_t ftype, const char *na
                            uint32_t name_len);
 
 static bool e2_scan_dir(const fs_node_t *dir, e2_dir_cb cb, void *ctx) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(dir->cluster, inode)) return false;
 
@@ -814,7 +816,7 @@ static bool e2_lookup_locked(const char *path, fs_node_t *out) {
 
             uint16_t mode = 0;
             {
-                uint8_t inode[256];
+                uint8_t inode[256] __attribute__((aligned(8)));
                 if (e2.inode_size <= sizeof inode && e2_read_inode(cur.cluster, inode))
                     mode = rd16(inode + 0);
             }
@@ -908,7 +910,7 @@ static bool e2_read_locked(const fs_node_t *node, uint32_t offset, void *buf, ui
     if (offset >= node->size) return false;
     if (len > node->size - offset) len = node->size - offset;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(node->cluster, inode)) return false;
 
@@ -1014,7 +1016,7 @@ static bool e2_read_locked(const fs_node_t *node, uint32_t offset, void *buf, ui
 static bool e2_readlink_locked(const fs_node_t *node, char *buf, uint32_t size) {
     if (!e2.mounted || !node || !buf || !size) return false;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(node->cluster, inode)) return false;
 
@@ -1046,7 +1048,7 @@ static int e2_write_locked(fs_node_t *node, uint32_t offset, const void *buf, ui
     if (!len) return 0;
     if (offset > UINT32_MAX - len) return ABI_EINVAL;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(node->cluster, inode)) return ABI_EIO;
 
@@ -1271,7 +1273,7 @@ static uint32_t e2_open_count(uint32_t ino) {
 static int e2_truncate_locked(fs_node_t *node) {
     if (!e2.mounted || !node) return ABI_EINVAL;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(node->cluster, inode)) return ABI_EIO;
 
@@ -1294,7 +1296,7 @@ static int e2_truncate_locked(fs_node_t *node) {
 static int e2_resize_locked(fs_node_t *node, uint32_t size) {
     if (!e2.mounted || !node) return ABI_EINVAL;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(node->cluster, inode)) return ABI_EIO;
 
@@ -1340,7 +1342,7 @@ static bool e2_split_path(const char *path, char *dir, size_t dir_max, char *nam
 
 static bool e2_dir_find(const fs_node_t *dir, const char *name, uint32_t *out_ino,
                          uint32_t *out_block, uint32_t *out_off) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(dir->cluster, inode)) return false;
 
@@ -1380,7 +1382,7 @@ static bool e2_dir_find(const fs_node_t *dir, const char *name, uint32_t *out_in
 }
 
 static bool e2_touch_dir(fs_node_t *dir) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(dir->cluster, inode)) return false;
     uint32_t *mtime = (uint32_t *)(inode + 16);
@@ -1397,7 +1399,7 @@ static void e2_stamp_generation(uint8_t *inode) {
 }
 
 static bool e2_bump_links(uint32_t ino, int delta) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(ino, inode)) return false;
     uint16_t *links = (uint16_t *)(inode + 26);
@@ -1432,7 +1434,7 @@ static bool e2_dir_add(fs_node_t *dir, uint32_t ino, uint8_t ftype, const char *
     uint32_t need = 8 + name_len;
     need = (need + 3) & ~3u;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(dir->cluster, inode)) return false;
 
@@ -1545,7 +1547,7 @@ static int e2_create_locked(const char *path, fs_node_t *out, uint32_t mode, uin
     uint32_t ino = 0;
     if (!e2_alloc_inode(&ino)) return ABI_ENOSPC;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     memset(inode, 0, sizeof inode);
     e2_stamp_generation(inode);
@@ -1617,7 +1619,7 @@ static int e2_mkdir_locked(const char *path, fs_node_t *out) {
     dbuf[20] = '.';
     dbuf[21] = '.';
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     memset(inode, 0, sizeof inode);
     e2_stamp_generation(inode);
@@ -1669,7 +1671,7 @@ static int e2_unlink_locked(const char *path) {
     if (!e2_node_from_inode(ino, name, &node)) return ABI_EIO;
     if (node.is_dir) return ABI_EISDIR;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(ino, inode)) return ABI_EIO;
 
@@ -1728,7 +1730,7 @@ static int e2_rmdir_locked(const char *path) {
     while (e2_iterate_locked(&sub, count, &ent)) count++;
     if (count) return ABI_ENOTEMPTY;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(ino, inode)) return ABI_EIO;
 
@@ -1807,7 +1809,7 @@ static int e2_symlink_locked(const char *target, const char *path, fs_node_t *ou
     uint32_t ino = 0;
     if (!e2_alloc_inode(&ino)) return ABI_ENOSPC;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     memset(inode, 0, sizeof inode);
     e2_stamp_generation(inode);
@@ -1869,7 +1871,7 @@ static int e2_symlink(const char *target, const char *path, fs_node_t *out) {
 static int e2_chmod_locked(fs_node_t *node, uint32_t mode) {
     if (!e2.mounted || !node) return ABI_EINVAL;
 
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(node->cluster, inode)) return ABI_EIO;
 
@@ -1949,7 +1951,7 @@ static int e2_rmdir(const char *path) {
 }
 
 static int e2_set_times_locked(const fs_node_t *node, int64_t atime, int64_t mtime) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(node->cluster, inode)) return ABI_EIO;
     if (atime >= 0) *(uint32_t *)(inode + 8) = (uint32_t)atime;
@@ -2003,11 +2005,14 @@ static bool e2_sync(void) {
 
 static int e2_chown_locked(fs_node_t *node, int uid, int gid) {
     if (!e2.mounted || !node) return ABI_EINVAL;
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return ABI_EINVAL;
     if (!e2_read_inode(node->cluster, inode)) return ABI_EIO;
+    struct task *t = task_current();
+    bool privileged = !t || t->euid == 0;
     if (uid >= 0) *(uint16_t *)(inode + 2) = (uint16_t)uid;
     if (gid >= 0) *(uint16_t *)(inode + 24) = (uint16_t)gid;
+    if (!privileged) *(uint16_t *)(inode) &= (uint16_t)~06000u;
     *(uint32_t *)(inode + 12) = (uint32_t)rtc_unix_time();
     if (!e2_write_inode(node->cluster, inode)) return ABI_EIO;
     return 0;
@@ -2050,7 +2055,7 @@ static void e2_release(const fs_node_t *node) {
     if (!e2.mounted || !node) return;
     spin_lock(&e2_lock);
     if (e2_open_dec(node->cluster) == 0) {
-        uint8_t inode[256];
+        uint8_t inode[256] __attribute__((aligned(8)));
         if (e2.inode_size <= sizeof inode && e2_read_inode(node->cluster, inode)) {
             if (rd16(inode + 26) == 0 && rd32(inode + 20) != 0) {
                 e2_free_tail(inode, 0);
@@ -2089,7 +2094,7 @@ static int e2_link(const char *oldpath, const char *newpath) {
 }
 
 static bool e2_dir_set_dotdot(fs_node_t *dir, uint32_t parent_ino) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return false;
     if (!e2_read_inode(dir->cluster, inode)) return false;
 
@@ -2119,7 +2124,7 @@ static bool e2_dir_set_dotdot(fs_node_t *dir, uint32_t parent_ino) {
 }
 
 static void e2_drop_link(uint32_t ino) {
-    uint8_t inode[256];
+    uint8_t inode[256] __attribute__((aligned(8)));
     if (e2.inode_size > sizeof inode) return;
     if (!e2_read_inode(ino, inode)) return;
 

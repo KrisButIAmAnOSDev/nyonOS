@@ -1,0 +1,312 @@
+--- a/configure
++++ b/configure
+@@ -5897,7 +5897,7 @@
+   ;;
+ 
+ # This must be glibc/ELF.
+-linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu*)
++linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu* | nyonos*)
+   lt_cv_deplibs_check_method=pass_all
+   ;;
+ 
+@@ -9397,7 +9397,7 @@
+       lt_prog_compiler_static='-non_shared'
+       ;;
+ 
+-    linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu*)
++    linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu* | nyonos*)
+       case $cc_basename in
+       # old Intel for x86_64, which still supported -KPIC.
+       ecc*)
+@@ -11889,7 +11889,7 @@
+   ;;
+ 
+ # This must be glibc/ELF.
+-linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu*)
++linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu* | nyonos*)
+   version_type=linux # correct to gnu/linux during the next big refactor
+   need_lib_prefix=no
+   need_version=no
+@@ -15383,7 +15383,7 @@
+         inherit_rpath_CXX=yes
+         ;;
+ 
+-      linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu*)
++      linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu* | nyonos*)
+         case $cc_basename in
+           KCC*)
+ 	    # Kuck and Associates, Inc. (KAI) C++ Compiler
+@@ -16200,7 +16200,7 @@
+ 	    ;;
+ 	esac
+ 	;;
+-      linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu*)
++      linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu* | nyonos*)
+ 	case $cc_basename in
+ 	  KCC*)
+ 	    # KAI C++ Compiler
+@@ -17271,7 +17271,7 @@
+   ;;
+ 
+ # This must be glibc/ELF.
+-linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu*)
++linux* | k*bsd*-gnu | kopensolaris*-gnu | gnu* | nyonos*)
+   version_type=linux # correct to gnu/linux during the next big refactor
+   need_lib_prefix=no
+   need_version=no
+@@ -27128,7 +27128,7 @@
+             pthread_cflags="-D_REENTRANT -D_THREAD_SAFE"
+             pthread_lib=""
+             ;;
+-        *-*-linux*|*-*-uclinux*)
++        *-*-linux*|*-*-uclinux*|*-*-nyonos*)
+             pthread_cflags="-D_REENTRANT"
+             pthread_lib="-lpthread"
+             ;;
+@@ -28627,7 +28627,7 @@
+ have_locale=no
+ 
+ case "$host" in
+-    *-*-linux*|*-*-uclinux*|*-*-gnu*|*-*-k*bsd*-gnu|*-*-bsdi*|*-*-freebsd*|*-*-dragonfly*|*-*-netbsd*|*-*-openbsd*|*-*-sysv5*|*-*-solaris*|*-*-hpux*|*-*-aix*|*-*-minix*|*-*-nto*)
++    *-*-linux*|*-*-uclinux*|*-*-nyonos*|*-*-gnu*|*-*-k*bsd*-gnu|*-*-bsdi*|*-*-freebsd*|*-*-dragonfly*|*-*-netbsd*|*-*-openbsd*|*-*-sysv5*|*-*-solaris*|*-*-hpux*|*-*-aix*|*-*-minix*|*-*-nto*)
+         case "$host" in
+             *-*-android*)
+                 # Android
+@@ -28649,6 +28649,7 @@
+                 ;;
+             *-*-linux*)         ARCH=linux ;;
+             *-*-uclinux*)       ARCH=linux ;;
++            *-*-nyonos*)        ARCH=linux ;;
+             *-*-kfreebsd*-gnu)  ARCH=kfreebsd-gnu ;;
+             *-*-knetbsd*-gnu)   ARCH=knetbsd-gnu ;;
+             *-*-kopenbsd*-gnu)  ARCH=kopenbsd-gnu ;;
+@@ -29812,6 +29813,16 @@
+     fi
+     SOURCES="$SOURCES $srcdir/src/video/dummy/*.c"
+ fi
++case "$host" in
++    *-*-nyonos*)
++
++printf "%s\n" "#define SDL_VIDEO_DRIVER_NYONOS 1" >>confdefs.h
++
++    SOURCES="$SOURCES $srcdir/src/video/nyonos/*.c"
++    SUMMARY_video="${SUMMARY_video} nyonos"
++    have_video=yes
++    ;;
++esac
+ if test x$have_misc != xyes; then
+     if test x$enable_misc = xyes; then
+ 
+--- a/include/SDL_config.h.in
++++ b/include/SDL_config.h.in
+@@ -375,6 +375,7 @@
+ #undef SDL_VIDEO_DRIVER_DIRECTFB
+ #undef SDL_VIDEO_DRIVER_DIRECTFB_DYNAMIC
+ #undef SDL_VIDEO_DRIVER_DUMMY
++#undef SDL_VIDEO_DRIVER_NYONOS
+ #undef SDL_VIDEO_DRIVER_WINDOWS
+ #undef SDL_VIDEO_DRIVER_WAYLAND
+ #undef SDL_VIDEO_DRIVER_WAYLAND_QT_TOUCH
+--- a/src/video/SDL_sysvideo.h
++++ b/src/video/SDL_sysvideo.h
+@@ -474,6 +474,7 @@
+ extern VideoBootStrap KMSDRM_bootstrap;
+ extern VideoBootStrap KMSDRM_LEGACY_bootstrap;
+ extern VideoBootStrap DUMMY_bootstrap;
++extern VideoBootStrap NYONOS_bootstrap;
+ extern VideoBootStrap DUMMY_evdev_bootstrap;
+ extern VideoBootStrap Wayland_bootstrap;
+ extern VideoBootStrap NACL_bootstrap;
+--- a/src/video/SDL_video.c
++++ b/src/video/SDL_video.c
+@@ -145,6 +145,9 @@
+ #ifdef SDL_VIDEO_DRIVER_OFFSCREEN
+     &OFFSCREEN_bootstrap,
+ #endif
++#ifdef SDL_VIDEO_DRIVER_NYONOS
++    &NYONOS_bootstrap,
++#endif
+ #ifdef SDL_VIDEO_DRIVER_DUMMY
+     &DUMMY_bootstrap,
+ #ifdef SDL_INPUT_LINUXEV
+--- /dev/null
++++ b/src/video/nyonos/SDL_nyonosvideo.c
+@@ -0,0 +1,178 @@
++#include "../../SDL_internal.h"
++
++#ifdef SDL_VIDEO_DRIVER_NYONOS
++
++#include "SDL_video.h"
++#include "SDL_mouse.h"
++#include "../SDL_sysvideo.h"
++#include "../SDL_pixels_c.h"
++#include "../../events/SDL_events_c.h"
++
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <string.h>
++
++#define NYONOSVID_DRIVER_NAME "nyonos"
++
++struct nyonos_fbinfo {
++    Uint32 xres, yres, xres_virtual, yres_virtual;
++    Uint32 xoffset, yoffset, bits_per_pixel, grayscale;
++    Uint8 red_size, red_shift, green_size, green_shift;
++    Uint8 blue_size, blue_shift, reserved_size, reserved_shift;
++};
++
++struct nyonos_fbmap {
++    void *addr;
++    size_t size;
++    Uint32 id;
++};
++
++struct nyonos_screen_create {
++    Uint32 w, h;
++    Uint64 phys, size;
++    Uint32 id;
++};
++
++struct nyonos_screen_present {
++    Uint32 id;
++    Uint32 x, y, w, h;
++};
++
++static int NYONOS_VideoInit(_THIS);
++static void NYONOS_VideoQuit(_THIS);
++static void NYONOS_PumpEvents(_THIS);
++static int NYONOS_CreateWindowFramebuffer(_THIS, SDL_Window *window, Uint32 *format, void **pixels, int *pitch);
++static int NYONOS_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Rect *rects, int numrects);
++static void NYONOS_DestroyWindowFramebuffer(_THIS, SDL_Window *window);
++
++static void NYONOS_DeleteDevice(SDL_VideoDevice *device) {
++    SDL_free(device);
++}
++
++static Uint32 make_format(const struct nyonos_fbinfo *info) {
++    Uint32 rmask, gmask, bmask, amask = 0;
++    if (info->bits_per_pixel == 32 && info->red_size == 0) {
++        rmask = 0x000000ffu; gmask = 0x0000ff00u; bmask = 0x00ff0000u; amask = 0xff000000u;
++    } else {
++        rmask = ((1u << info->red_size) - 1u) << info->red_shift;
++        gmask = ((1u << info->green_size) - 1u) << info->green_shift;
++        bmask = ((1u << info->blue_size) - 1u) << info->blue_shift;
++        if (info->reserved_size) amask = ((1u << info->reserved_size) - 1u) << info->reserved_shift;
++    }
++    return SDL_MasksToPixelFormatEnum((int)info->bits_per_pixel, rmask, gmask, bmask, amask);
++}
++
++static SDL_VideoDevice *NYONOS_CreateDevice(void) {
++    SDL_VideoDevice *device = (SDL_VideoDevice *)SDL_calloc(1, sizeof(SDL_VideoDevice));
++    if (!device) { SDL_OutOfMemory(); return NULL; }
++    device->VideoInit = NYONOS_VideoInit;
++    device->VideoQuit = NYONOS_VideoQuit;
++    device->PumpEvents = NYONOS_PumpEvents;
++    device->CreateWindowFramebuffer = NYONOS_CreateWindowFramebuffer;
++    device->UpdateWindowFramebuffer = NYONOS_UpdateWindowFramebuffer;
++    device->DestroyWindowFramebuffer = NYONOS_DestroyWindowFramebuffer;
++    device->free = NYONOS_DeleteDevice;
++    device->driverdata = NULL;
++    return device;
++}
++
++VideoBootStrap NYONOS_bootstrap = {
++    NYONOSVID_DRIVER_NAME, "SDL nyonOS framebuffer video driver",
++    NYONOS_CreateDevice, NULL
++};
++
++static int NYONOS_VideoInit(_THIS) {
++    struct nyonos_fbinfo info;
++    SDL_DisplayMode mode;
++    int fd;
++
++    fd = open("/DEV/FB0", O_RDWR);
++    if (fd < 0) { SDL_SetError("nyonos: cannot open /DEV/FB0"); return -1; }
++    memset(&info, 0, sizeof info);
++    if (ioctl(fd, 0x4600, &info) != 0) { close(fd); SDL_SetError("nyonos: FB ioctl failed"); return -1; }
++    if (!info.xres || !info.yres) { close(fd); SDL_SetError("nyonos: no framebuffer mode"); return -1; }
++    _this->driverdata = (void *)(intptr_t)fd;
++
++    SDL_zero(mode);
++    mode.format = make_format(&info);
++    if (mode.format == SDL_PIXELFORMAT_UNKNOWN) mode.format = SDL_PIXELFORMAT_RGB888;
++    mode.w = (int)info.xres;
++    mode.h = (int)info.yres;
++    mode.refresh_rate = 60;
++    mode.driverdata = NULL;
++    if (SDL_AddBasicVideoDisplay(&mode) < 0) { close(fd); return -1; }
++    SDL_AddDisplayMode(&_this->displays[0], &mode);
++    return 0;
++}
++
++static void NYONOS_VideoQuit(_THIS) {
++    if (_this->driverdata) {
++        close((int)(intptr_t)_this->driverdata);
++        _this->driverdata = NULL;
++    }
++}
++
++static void NYONOS_PumpEvents(_THIS) {
++    (void)_this;
++}
++
++static int NYONOS_CreateWindowFramebuffer(_THIS, SDL_Window *window, Uint32 *format,
++                                          void **pixels, int *pitch) {
++    struct nyonos_fbinfo info;
++    struct nyonos_fbmap *map;
++    int fd, w, h;
++    size_t total;
++    void *fb;
++
++    struct nyonos_screen_create sc;
++    NYONOS_DestroyWindowFramebuffer(_this, window);
++    fd = (int)(intptr_t)_this->driverdata;
++    if (fd < 0) return -1;
++    memset(&info, 0, sizeof info);
++    if (ioctl(fd, 0x4600, &info) != 0) return -1;
++
++    SDL_GetWindowSizeInPixels(window, &w, &h);
++    memset(&sc, 0, sizeof sc);
++    sc.w = (Uint32)w;
++    sc.h = (Uint32)h;
++    if (ioctl(fd, 0x4680, &sc) != 0) { SDL_SetError("nyonos: screen create failed"); return -1; }
++
++    total = (size_t)sc.size;
++    fb = (void *)(uintptr_t)sc.phys;
++    map = (struct nyonos_fbmap *)SDL_malloc(sizeof(*map));
++    if (!map) return -1;
++    map->addr = fb;
++    map->size = total;
++    map->id = sc.id;
++    SDL_SetWindowData(window, "_SDL_NyonosFB", map);
++
++    *format = make_format(&info);
++    if (*format == SDL_PIXELFORMAT_UNKNOWN) *format = SDL_PIXELFORMAT_RGB888;
++    *pixels = fb;
++    *pitch = (int)(w * (info.bits_per_pixel / 8));
++    return 0;
++}
++
++static int NYONOS_UpdateWindowFramebuffer(_THIS, SDL_Window *window, const SDL_Rect *rects,
++                                          int numrects) {
++    struct nyonos_fbmap *map = (struct nyonos_fbmap *)SDL_GetWindowData(window, "_SDL_NyonosFB");
++    int fd = (int)(intptr_t)_this->driverdata;
++    if (!map || fd < 0) return -1;
++    for (int i = 0; i < numrects; i++) {
++        struct nyonos_screen_present p;
++        p.id = map->id;
++        p.x = (Uint32)rects[i].x; p.y = (Uint32)rects[i].y;
++        p.w = (Uint32)rects[i].w; p.h = (Uint32)rects[i].h;
++        ioctl(fd, 0x4681, &p);
++    }
++    return 0;
++}
++
++static void NYONOS_DestroyWindowFramebuffer(_THIS, SDL_Window *window) {
++    struct nyonos_fbmap *map = (struct nyonos_fbmap *)SDL_SetWindowData(window, "_SDL_NyonosFB", NULL);
++    SDL_free(map);
++}
++
++#endif

@@ -152,6 +152,23 @@ static paddr_t memmap_carve(struct limine_memmap_response *memmap, size_t size) 
     return 0;
 }
 
+static paddr_t memmap_carve_low(struct limine_memmap_response *memmap, size_t size, paddr_t limit) {
+    for (size_t i = 0; i < memmap->entry_count; i++) {
+        struct limine_memmap_entry *entry = memmap->entries[i];
+        if (entry->type != LIMINE_MEMMAP_USABLE || entry->length < size) continue;
+        paddr_t base = entry->base;
+        if (base >= limit || base + size > limit) continue;
+        entry->base += size;
+        entry->length -= size;
+        return base;
+    }
+    return 0;
+}
+
+#define DMA_POOL_PAGES 64
+static paddr_t dma_pool_base;
+static uint32_t dma_pool_used;
+
 void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     pmm_hhdm_offset = hhdm_offset;
 
@@ -164,6 +181,10 @@ void pmm_init(struct limine_memmap_response *memmap, uint64_t hhdm_offset) {
     }
 
     total_pages = (size_t)((max_addr + PAGE_SIZE - 1) / PAGE_SIZE);
+
+    dma_pool_base = memmap_carve_low(memmap, DMA_POOL_PAGES * PAGE_SIZE, 0x1000000);
+    kprintf(PRINT_SERIAL, "PMM: ISA DMA pool at %x (%u pages)\n",
+            (unsigned)dma_pool_base, dma_pool_base ? DMA_POOL_PAGES : 0);
 
     paddr_t share_phys = memmap_carve(memmap, (size_t)total_pages * 4);
     paddr_t state_phys = memmap_carve(memmap, total_pages);
@@ -288,6 +309,43 @@ bool pmm_alloc(paddr_t *out, size_t pages) {
     for (size_t i = 0; i < ((size_t)1 << order); i++)
         pmm_tags[page + i] = pmm_current_tag;
     *out = page_addr(page);
+    return true;
+}
+
+bool pmm_alloc_low(paddr_t *out, size_t pages, paddr_t limit) {
+    if (!out || !pages || !limit) return false;
+    size_t limit_page = page_index(limit);
+    if (limit_page > total_pages) limit_page = total_pages;
+
+    lock_acquire(LOCK_PMM, &pmm_lock);
+    size_t run = 0, start = 0;
+    for (size_t i = 0; i < limit_page; i++) {
+        if (pmm_state[i] == PMM_STATE_FREE(0)) {
+            if (run == 0) start = i;
+            run++;
+            if (run >= pages) {
+                for (size_t j = start; j < start + pages; j++)
+                    pmm_state[j] = PMM_STATE_USED(0);
+                __atomic_sub_fetch(&free_pages, pages, __ATOMIC_RELAXED);
+                lock_release(LOCK_PMM, &pmm_lock);
+                *out = page_addr(start);
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    lock_release(LOCK_PMM, &pmm_lock);
+    return false;
+}
+
+bool pmm_dma_alloc(paddr_t *out, size_t pages) {
+    if (!out || !pages || pages > DMA_POOL_PAGES || !dma_pool_base) return false;
+    uint32_t need = (uint32_t)pages;
+    uint32_t idx = (dma_pool_used + need - 1) / need * need;
+    if (idx + need > DMA_POOL_PAGES) return false;
+    dma_pool_used = idx + need;
+    *out = dma_pool_base + (paddr_t)idx * PAGE_SIZE;
     return true;
 }
 

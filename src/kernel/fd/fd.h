@@ -79,6 +79,7 @@
 #define KOBJ_EPOLL   11
 #define KOBJ_RANDOM  12
 #define KOBJ_MEMFD   13
+#define KOBJ_SOCKET  14
 
 struct task;
 struct kobject;
@@ -92,6 +93,7 @@ struct kobject_ops {
     int (*wait_writable)(struct kobject *o);
     bool (*poll_ready)(struct kobject *o, uint16_t events, uint16_t *revents);
     int (*ioctl)(struct kobject *o, unsigned req, uint64_t arg, struct task *t);
+    int (*mmap)(struct kobject *o, uint64_t hint, uint64_t len, uint8_t prot, uint64_t *out);
 };
 
 struct kobject {
@@ -159,6 +161,7 @@ int fd_truncate(struct task *t, int fd, uint64_t len);
 int fd_sync(struct task *t, int fd);
 int fd_utimens(struct task *t, int fd, int64_t atime, int64_t mtime);
 int fd_chmod(struct task *t, int fd, unsigned mode);
+int fd_mmap(struct task *t, int fd, uint64_t hint, uint64_t len, uint8_t prot, uint64_t *out);
 void fd_close_cloexec(struct task *t);
 int fd_dup2(struct task *t, int oldfd, int newfd, uint32_t flags);
 int fd_dup_min(struct task *t, int oldfd, uint32_t min);

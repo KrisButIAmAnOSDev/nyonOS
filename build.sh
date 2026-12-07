@@ -14,7 +14,21 @@ if [ ! -x "/tmp/limine-binary/limine" ]; then
 fi
 
 echo "Creating bootable disk image..."
-dd if=/dev/zero bs=1M count=64 of=nyonOS.img
+BOOT_MB=${BOOT_MB:-64}
+DISK_MB=$((BOOT_MB + ${EXT2_MB:-512} + 12))
+DISK_SECT=$((DISK_MB * 2048))
+BIOS_START=2048
+BIOS_END=4095
+EFI_START=4096
+EFI_END=$((EFI_START + BOOT_MB * 2048 - 1))
+ROOT_START=$((EFI_END + 1))
+ROOT_END=$((DISK_SECT - 34))
+dd if=/dev/zero bs=1M count=$DISK_MB of=nyonOS.img status=none
+sgdisk --clear \
+    -n 1:$BIOS_START:$BIOS_END -t 1:ef02 \
+    -n 2:$EFI_START:$EFI_END -t 2:ef00 \
+    -n 3:$ROOT_START:$ROOT_END -t 3:8300 \
+    nyonOS.img > /dev/null
 
 awk 'BEGIN{printf "that my jarona"; for(i=0;i<2986;i++) printf "."}' > /tmp/nyonos-fs-test.txt
 printf 'inner payload\n' > /tmp/nyonos-fs-inner.txt
@@ -55,6 +69,12 @@ EOF
 
 printf 'nyon\n' > "$EXT2_STAGE/etc/hostname"
 
+printf 'nameserver 10.0.2.3\n' > "$EXT2_STAGE/etc/resolv.conf"
+cat > "$EXT2_STAGE/etc/services" <<'EOF'
+domain 53/udp
+domain 53/tcp
+EOF
+
 cat > "$EXT2_STAGE/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/BIN/bash
 nyon:x:1000:1000:nyon:/:/BIN/bash
@@ -91,6 +111,55 @@ if [ -f src/user/bin/asynctest ]; then
 fi
 if [ -f src/user/bin/mmaptest ]; then
     PROGRAMS="$PROGRAMS mmaptest"
+fi
+if [ -f src/user/bin/cpptest ]; then
+    PROGRAMS="$PROGRAMS cpptest"
+fi
+if [ -f src/user/bin/nyonsound ]; then
+    PROGRAMS="$PROGRAMS nyonsound"
+fi
+if [ -f src/user/bin/thrkill ]; then
+    PROGRAMS="$PROGRAMS thrkill"
+fi
+if [ -f src/user/bin/sdldemo ]; then
+    PROGRAMS="$PROGRAMS sdldemo"
+fi
+if [ -f src/user/bin/sdlcube ]; then
+    PROGRAMS="$PROGRAMS sdlcube"
+fi
+if [ -f src/user/bin/screentest2 ]; then
+    PROGRAMS="$PROGRAMS screentest2"
+fi
+if [ -f src/user/bin/screentest ]; then
+    PROGRAMS="$PROGRAMS screentest"
+fi
+if [ -f src/user/bin/gfxtest ]; then
+    PROGRAMS="$PROGRAMS gfxtest"
+fi
+if [ -f src/user/bin/sdltest ]; then
+    PROGRAMS="$PROGRAMS sdltest"
+fi
+if [ -f src/user/bin/bc ]; then
+    PROGRAMS="$PROGRAMS bc"
+fi
+if [ -f src/user/bin/ztest ]; then
+    PROGRAMS="$PROGRAMS ztest"
+fi
+if [ -f src/user/bin/playfile ]; then
+    PROGRAMS="$PROGRAMS playfile"
+fi
+if [ -f tools/libz.so ]; then
+    cp tools/libz.so "$EXT2_STAGE/usr/lib/libz.so"
+fi
+if [ -f tools/libSDL2.so ]; then
+    cp tools/libSDL2.so "$EXT2_STAGE/usr/lib/libSDL2.so"
+    ln -sf libSDL2.so "$EXT2_STAGE/usr/lib/libSDL2-2.0.so.0"
+fi
+if [ -f src/user/bin/audiotest ]; then
+    PROGRAMS="$PROGRAMS audiotest"
+fi
+if [ -f src/user/bin/chmodtest ]; then
+    PROGRAMS="$PROGRAMS chmodtest"
 fi
 if [ -f src/user/bin/who ]; then
     PROGRAMS="$PROGRAMS who"
@@ -142,10 +211,6 @@ if [ -f src/user/bin/fdprobe ]; then
     PROGRAMS="$PROGRAMS fdprobe"
 fi
 
-if [ -f src/user/bin/mandel ]; then
-    PROGRAMS="$PROGRAMS mandel"
-fi
-
 if [ -f src/user/bin/tlstest ]; then
     PROGRAMS="$PROGRAMS tlstest"
 fi
@@ -180,7 +245,7 @@ fi
 
 if [ -n "$BB_BIN" ] && [ -f "$BB_BIN" ]; then
     cp "$BB_BIN" "$EXT2_STAGE/BIN/busybox"
-    BB_APPLETS="basename cat whoami cksum clear cmp comm cp cut date dd diff dirname du echo env expand expr false find grep head hexdump hostname id install kill ln ls md5sum mkdir mktemp more mv nl od printf printenv ps pwd readlink rev rm rmdir sed seq sha256sum shred sleep sort split stat sync tac tail tee test timeout touch tr true uname unexpand uniq wc which xargs yes"
+    BB_APPLETS="basename cat whoami cksum clear cmp comm cp cut date dd diff dirname du echo env expand expr false find grep head hexdump hostname id install kill ln ls md5sum mkdir mktemp more mv nl od ping printf printenv ps pwd readlink rev rm rmdir sed seq sha256sum shred sleep sort split stat sync tac tail tee test timeout touch tr true uname unexpand uniq wc which xargs yes"
     for applet in $BB_APPLETS; do
         ln -sf busybox "$EXT2_STAGE/BIN/$applet"
     done
@@ -247,6 +312,24 @@ add:
     add %esi, %eax
     ret
 ASEOF
+    if [ -f build/ports/test.mp3 ]; then
+        cp build/ports/test.mp3 "$EXT2_STAGE/test/test.mp3"
+    fi
+    if [ -f build/ports/nyon.mp3 ]; then
+        cp build/ports/nyon.mp3 "$EXT2_STAGE/test/nyon.mp3"
+    elif [ -f /home/quan/Downloads/nyon.mp3 ]; then
+        cp /home/quan/Downloads/nyon.mp3 "$EXT2_STAGE/test/nyon.mp3"
+    fi
+    cat > "$EXT2_STAGE/test/Makefile" <<'MKEOF'
+all: gmhello
+
+gmhello: gmhello.o
+	tcc -o gmhello gmhello.o
+
+gmhello.o: gmhello.c
+	tcc -c gmhello.c -o gmhello.o
+MKEOF
+    printf '#include <stdio.h>\nint main(void){printf("GMAKE BUILT THIS\\n");return 0;}\n' > "$EXT2_STAGE/test/gmhello.c"
     cat > "$EXT2_STAGE/test/showcase.sh" <<'SHEOF'
 echo "=== WHO shared memory ==="
 who
@@ -262,15 +345,46 @@ ld -o /BIN/show2 /test/host.o /test/libhost.a
 /BIN/show2
 echo SELFHOST_EXIT=$?
 echo "=== INSPECT ==="
-readelf -h /BIN/show2 | head -8
+readelf -h /BIN/show2
 nm /BIN/show2
-objdump -d /BIN/show2 | tail -6
+echo "=== COREDUMP ==="
+readelf -h /test/core
+readelf -n /test/core
 echo "=== DONE ==="
 SHEOF
 fi
 
+if [ -f tools/micropython.bin ]; then
+    cp tools/micropython.bin "$EXT2_STAGE/BIN/micropython"
+    cat > "$EXT2_STAGE/test/mptest.py" <<'PYEOF'
+x = [i * i for i in range(10)]
+print("sum:", sum(x))
+d = {"a": 1, "b": 2}
+print("dict:", d["a"] + d["b"])
+try:
+    raise ValueError("test")
+except Exception as e:
+    print("caught:", str(e))
+s = "hello" + " world"
+print("str:", s, len(s))
+class A:
+    def __init__(self, v): self.v = v
+    def get(self): return self.v
+print("class:", A(42).get())
+PYEOF
+fi
+
+if [ -f tools/gnumake.bin ]; then
+    cp tools/gnumake.bin "$EXT2_STAGE/BIN/gmake"
+fi
+
 if [ -f tools/tcc.bin ]; then
     cp tools/tcc.bin "$EXT2_STAGE/BIN/tcc"
+    mkdir -p "$EXT2_STAGE/usr/lib/tcc/include" "$EXT2_STAGE/usr/include"
+    if [ -d build/ports/tcc/include ]; then
+        cp build/ports/tcc/include/*.h "$EXT2_STAGE/usr/lib/tcc/include/"
+        cp build/ports/tcc/include/*.h "$EXT2_STAGE/usr/include/"
+    fi
     mkdir -p "$EXT2_STAGE/usr/lib/tcc"
     if [ -f /home/quan/kawkaw/tcc-bootstrap/libtcc1.a ]; then
         cp /home/quan/kawkaw/tcc-bootstrap/libtcc1.a "$EXT2_STAGE/usr/lib/tcc/libtcc1.a"
@@ -351,23 +465,23 @@ mke2fs -q -t ext2 -b 1024 -I 128 -d "$EXT2_STAGE" \
     -O ^resize_inode,^dir_index,^filetype,^ext_attr,^sparse_super,^large_file,^huge_file,^dir_nlink,^extra_isize,^metadata_csum,^orphan_file,^64bit,^has_journal \
     build/ext2.img 2>/dev/null || mke2fs -q -t ext2 -b 1024 -I 128 -d "$EXT2_STAGE" build/ext2.img
 
-PATH=$PATH:/usr/sbin:/sbin sgdisk nyonOS.img -n 1:2048 -t 1:ef00 -m 1
+dd if=build/ext2.img of=nyonOS.img bs=512 seek=$ROOT_START conv=notrunc status=none
 
-mformat -i nyonOS.img@@1M -T 126976 -h 64 -s 32 ::
-mmd -i nyonOS.img@@1M ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/limine 2>/dev/null
+mformat -i nyonOS.img@@2M -h 64 -s 32 ::
+mmd -i nyonOS.img@@2M ::/EFI ::/EFI/BOOT ::/boot ::/boot/limine ::/limine 2>/dev/null
 
-mcopy -i nyonOS.img@@1M bin/nyonOS ::/boot/
-mcopy -i nyonOS.img@@1M limine.cfg ::/boot/limine/limine.conf
-mcopy -i nyonOS.img@@1M limine.cfg ::/limine/limine.conf
-mcopy -i nyonOS.img@@1M limine.cfg ::/boot/limine.conf
-mcopy -i nyonOS.img@@1M /tmp/limine-binary/limine-bios.sys ::/boot/limine/
-mcopy -i nyonOS.img@@1M /tmp/limine-binary/limine-bios.sys ::/boot/
-mcopy -i nyonOS.img@@1M /tmp/limine-binary/limine-bios.sys ::/limine/
-mcopy -i nyonOS.img@@1M /tmp/limine-binary/limine-bios.sys ::/
-mcopy -i nyonOS.img@@1M /tmp/limine-binary/BOOTX64.EFI ::/EFI/BOOT/
-mcopy -i nyonOS.img@@1M /tmp/limine-binary/BOOTIA32.EFI ::/EFI/BOOT/
+mcopy -i nyonOS.img@@2M bin/nyonOS ::/boot/
+mcopy -i nyonOS.img@@2M limine.cfg ::/boot/limine/limine.conf
+mcopy -i nyonOS.img@@2M limine.cfg ::/limine/limine.conf
+mcopy -i nyonOS.img@@2M limine.cfg ::/boot/limine.conf
+mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/boot/limine/
+mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/boot/
+mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/limine/
+mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/
+mcopy -i nyonOS.img@@2M /tmp/limine-binary/BOOTX64.EFI ::/EFI/BOOT/
+mcopy -i nyonOS.img@@2M /tmp/limine-binary/BOOTIA32.EFI ::/EFI/BOOT/
 
-/tmp/limine-binary/limine bios-install nyonOS.img
+/tmp/limine-binary/limine bios-install nyonOS.img 1
 
 echo "=== Build Complete ==="
-echo "Boot with: qemu-system-x86_64 -drive format=raw,file=nyonOS.img -drive format=raw,file=build/ext2.img"
+echo "Boot with: qemu-system-x86_64 -drive format=raw,file=nyonOS.img"

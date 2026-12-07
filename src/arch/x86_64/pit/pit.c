@@ -22,8 +22,21 @@ static inline uint8_t inb(uint16_t port) {
 
 void pit_handler(struct isr_frame *frame) {
     pit_ticks++;
+    {
+        extern void kprintf_flush(void);
+        extern bool kprintf_busy(void);
+        if (!kprintf_busy()) kprintf_flush();
+    }
+    {
+        extern void rtl8139_poll(void);
+        extern void net_poll(uint64_t ticks);
+        rtl8139_poll();
+        net_poll(pit_ticks);
+    }
     task_tick(pit_ticks);
     timerfd_tick(pit_ticks);
+
+    task_itimer_check(pit_ticks);
 
     if (preempt_count() != 0) return;
 

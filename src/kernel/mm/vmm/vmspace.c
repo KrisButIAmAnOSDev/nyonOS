@@ -260,6 +260,27 @@ bool vm_fault_demand(struct vmspace *vs, vaddr_t addr) {
     return true;
 }
 
+int vm_dontneed(struct vmspace *vs, vaddr_t addr, size_t pages) {
+    if (!vs || !vs->pml4) return -1;
+    size_t freed = 0;
+    for (size_t i = 0; i < pages; i++) {
+        vaddr_t va = addr + i * PAGE_SIZE;
+        uint64_t e = vmm_query_in(vs->pml4, va);
+        if (!(e & PAGE_PRESENT)) continue;
+        paddr_t phys = e & VMM_PT_ADDR_MASK;
+        if (e & PAGE_SHAREDREF) {
+            if (pmm_unshare_ref(phys)) pmm_free(phys, 1);
+        } else if (e & PAGE_OWNED) {
+            pmm_free(phys, 1);
+        }
+        freed++;
+    }
+    vmm_unmap_keep(vs->pml4, addr, pages);
+    struct vm_region *r = vm_region_find(vs, addr);
+    if (r) r->demand = true;
+    return (int)freed;
+}
+
 bool vm_grow_stack(struct vmspace *vs, vaddr_t addr) {
     if (!vs || !vs->has_stack) return false;
     if (addr >= vs->stack_base || addr < vs->stack_bottom) return false;

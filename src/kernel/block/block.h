@@ -49,4 +49,14 @@ typedef struct {
 int mbr_parse(block_device_t *dev, mbr_entry_t *out, int max);
 bool mbr_is_fat(uint8_t type);
 
+typedef struct {
+    uint8_t type_guid[16];
+    uint64_t start_lba;
+    uint64_t end_lba;
+} gpt_entry_t;
+
+int gpt_parse(block_device_t *dev, gpt_entry_t *out, int max);
+bool gpt_is_linux(const gpt_entry_t *e);
+bool gpt_is_efi(const gpt_entry_t *e);
+
 #endif

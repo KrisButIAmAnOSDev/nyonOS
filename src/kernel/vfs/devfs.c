@@ -4,7 +4,7 @@
 #include "kernel/mm/vmm/vmm.h"
 #include "kernel/uaccess/uaccess.h"
 
-#define DEVFS_MAX_ENTRIES 8
+#define DEVFS_MAX_ENTRIES 16
 
 typedef struct {
     const char *name;
@@ -22,6 +22,7 @@ static const devfs_entry_t devfs_root_entries[] = {
     { "TTY", DEVFS_DEV_TTY, false, 0 },
     { "RANDOM", DEVFS_DEV_RANDOM, false, 0 },
     { "URANDOM", DEVFS_DEV_URANDOM, false, 0 },
+    { "PCM0", DEVFS_DEV_PCM0, false, 0 },
     { "INPUT", 0, true, 0 },
 };
 
@@ -46,7 +47,7 @@ static void devfs_fill(fs_node_t *out, const devfs_entry_t *e) {
 static const devfs_entry_t *devfs_table(const fs_node_t *dir, uint32_t *n_out) {
     if (!dir || !dir->is_dir) return NULL;
     if (dir->is_root) {
-        *n_out = 9;
+        *n_out = 10;
         return devfs_root_entries;
     }
     *n_out = 1;

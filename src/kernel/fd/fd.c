@@ -14,6 +14,8 @@
 #include "drivers/keyboard/keyboard.h"
 #include "kernel/tty/tty.h"
 #include "graphics/video/video.h"
+#include "kernel/mm/vmm/vmm.h"
+#include "kernel/mm/vmm/vmspace.h"
 #include "kernel/vfs/vfs.h"
 
 static struct console the_ttyin;
@@ -353,7 +355,23 @@ int fd_chmod(struct task *t, int fd, unsigned mode) {
     struct kobject *o = fd_get_checked(t, fd, KOBJ_FILE, 0);
     if (!o) return FD_EBADF;
     struct file *f = (struct file *)o;
+    if (!t || (t->euid != 0 && t->euid != f->node->uid)) {
+        kobject_put(o);
+        return FD_EPERM;
+    }
     int r = fs_node_chattr(f->node, mode);
+    kobject_put(o);
+    return r;
+}
+
+int fd_mmap(struct task *t, int fd, uint64_t hint, uint64_t len, uint8_t prot, uint64_t *out) {
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_TYPE_ANY, 0);
+    if (!o) return FD_EBADF;
+    if (!o->ops || !o->ops->mmap) {
+        kobject_put(o);
+        return FD_EINVAL;
+    }
+    int r = o->ops->mmap(o, hint, len, prot, out);
     kobject_put(o);
     return r;
 }
@@ -699,6 +717,10 @@ static int64_t console_write_at(struct kobject *o, const void *ubuf, uint32_t le
         kprintchar(s[i], c->dest);
     }
     kprintf_output_unlock();
+    {
+        extern void kprintf_flush(void);
+        kprintf_flush();
+    }
     return (int64_t)len;
 }
 
@@ -769,6 +791,11 @@ static void tty_serial_reset(void) {
 }
 
 void fd_tty_task_gone(uint32_t pid) {
+    {
+        extern void gfx_release(uint32_t pid);
+        screen_release(pid);
+        gfx_release(pid);
+    }
     preempt_disable();
     bool was_owner = (pid != 0 && keyboard_owner() == pid);
     if (was_owner) keyboard_set_owner(0);
@@ -780,6 +807,10 @@ void fd_tty_task_gone(uint32_t pid) {
 
 static int64_t console_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t off) {
     (void)o; (void)off;
+    {
+        extern uint32_t screen_active_id(void);
+        if (screen_active_id() != 0) return FD_EAGAIN;
+    }
     if (!ubuf || !len) return 0;
 
     struct task *t = task_current();
@@ -965,13 +996,50 @@ static int console_ioctl(struct kobject *o, unsigned req, uint64_t arg, struct t
             tty_winsize_set(0, &ws);
             return 0;
         }
+        case 0x4B3A: {
+            extern bool gfx_claim(uint32_t pid);
+            extern void gfx_release(uint32_t pid);
+            uint32_t mode = (uint32_t)arg;
+            if (mode == 0) { gfx_release(t->pid); return 0; }
+            if (mode == 1) return gfx_claim(t->pid) ? 0 : -16;
+            return FD_EINVAL;
+        }
+        case 0x4B3B: {
+            extern void gfx_get_mode(uint32_t *mode);
+            uint32_t mode = 0;
+            gfx_get_mode(&mode);
+            if (!copyout((void *)arg, &mode, sizeof mode)) return FD_EFAULT;
+            return 0;
+        }
         default:
             return FD_EINVAL;
     }
 }
 
 static int fb_ioctl(struct kobject *o, unsigned req, uint64_t arg, struct task *t) {
-    (void)o; (void)t;
+    (void)o;
+    if (req == 0x4680) {
+        if (!t) return FD_EINVAL;
+        struct fb_screen_create k;
+        memset(&k, 0, sizeof k);
+        if (!copyin(&k, (void *)(uintptr_t)arg, 8)) return FD_EFAULT;
+        int r = screen_create(t->pid, k.w, k.h, &k);
+        if (r) return r;
+        if (!copyout((void *)(uintptr_t)arg, &k, sizeof k)) return FD_EFAULT;
+        return 0;
+    }
+    if (req == 0x4681) {
+        if (!t) return FD_EINVAL;
+        struct { uint32_t id; struct fb_rect rect; } k;
+        if (!copyin(&k, (void *)(uintptr_t)arg, sizeof k)) return FD_EFAULT;
+        return screen_present(t->pid, k.id, &k.rect);
+    }
+    if (req == 0x4682) {
+        if (!t) return FD_EINVAL;
+        uint32_t id = 0;
+        if (!copyin(&id, (void *)(uintptr_t)arg, sizeof id)) return FD_EFAULT;
+        return screen_switch(t->pid, id);
+    }
     if (req != 0x4600) return FD_EINVAL;
     struct sys_fb info;
     if (!video_query(&info)) return FD_ENODEV;
@@ -988,11 +1056,16 @@ static int fb_ioctl(struct kobject *o, unsigned req, uint64_t arg, struct task *
     vinfo.bits_per_pixel = 32;
     vinfo.grayscale = 0;
     if (!copyout((void *)arg, &vinfo, sizeof vinfo)) return FD_EFAULT;
+    if (!copyout((void *)((uintptr_t)arg + sizeof vinfo), &info.red_size, 8)) return FD_EFAULT;
     return 0;
 }
 
 static int64_t input_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t off) {
     (void)off;
+    {
+        extern uint32_t screen_active_id(void);
+        if (screen_active_id() != 0) return 0;
+    }
     if (!ubuf || len < sizeof(struct sys_input_event)) return 0;
     struct input_file *in = (struct input_file *)o;
     struct sys_input_event ev;
@@ -1043,6 +1116,11 @@ static int64_t fb_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t 
 
 static int64_t fb_write_at(struct kobject *o, const void *ubuf, uint32_t len, uint64_t off) {
     (void)o;
+    struct task *t = task_current();
+    if (t) {
+        extern bool gfx_claim(uint32_t pid);
+        if (!gfx_claim(t->pid)) return -16;
+    }
     struct sys_fb info;
     if (!video_query(&info)) return FD_EIO;
     uint64_t total = (uint64_t)info.pitch * info.height;
@@ -1064,10 +1142,34 @@ static const struct kobject_ops tty_duplex_ops = {
     .ioctl = console_ioctl,
 };
 
+static int fb_mmap(struct kobject *o, uint64_t hint, uint64_t len, uint8_t prot, uint64_t *out) {
+    (void)o; (void)hint;
+    struct sys_fb info;
+    if (!video_query(&info)) return FD_ENODEV;
+    uint64_t total = (uint64_t)info.pitch * info.height;
+    if (len == 0 || len > total) return FD_EINVAL;
+    struct task *t = task_current();
+    if (!t || !t->vs) return FD_EINVAL;
+    if (!gfx_claim(t->pid)) return -16;
+
+    vaddr_t base = 0;
+    if (!vm_find_free(t->vs, 0x10000000, 0x40000000, total, &base)) return FD_ENOMEM;
+    uint64_t flags = (prot & VM_PROT_WRITE) ? VMM_USER_FLAGS : (VMM_USER_FLAGS & ~PAGE_WRITE);
+    if (!vmm_map_frames(t->vs->pml4, base, info.phys & ~(uint64_t)(PAGE_SIZE - 1),
+                        (total + PAGE_SIZE - 1) / PAGE_SIZE, flags, false, false))
+        return FD_ENOMEM;
+    if (vm_region_add(t->vs, base, base + ((total + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE,
+                      prot, VM_BACKING_PHYS) != 0)
+        return FD_ENOMEM;
+    *out = base;
+    return 0;
+}
+
 static const struct kobject_ops fb_ops = {
     .read_at = fb_read_at,
     .write_at = fb_write_at,
     .ioctl = fb_ioctl,
+    .mmap = fb_mmap,
 };
 
 static int64_t zero_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t off) {
@@ -1140,6 +1242,17 @@ int fd_open_dev(struct task *t, uint32_t dev_id, uint32_t oflags, fs_node_t *nod
             c->dest = PRINT_BOTH;
             int fd = fd_alloc(t, &c->obj, FD_RIGHT_READ | FD_RIGHT_WRITE, 0);
             kobject_put(&c->obj);
+            return fd;
+        }
+        case DEVFS_DEV_PCM0: {
+            extern void ac97_get_ops(void **ops_out, void **obj_out);
+            extern bool ac97_device_ready(void);
+            if (!ac97_device_ready()) return FD_ENODEV;
+            void *ops = 0, *obj = 0;
+            ac97_get_ops(&ops, &obj);
+            kobject_get((struct kobject *)obj);
+            int fd = fd_alloc(t, (struct kobject *)obj, FD_RIGHT_READ | FD_RIGHT_WRITE, 0);
+            kobject_put((struct kobject *)obj);
             return fd;
         }
         case DEVFS_DEV_RANDOM:

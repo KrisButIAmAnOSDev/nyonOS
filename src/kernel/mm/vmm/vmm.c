@@ -192,6 +192,11 @@ static bool vmm_map_in(struct page_table *root, vaddr_t vaddr, paddr_t paddr, si
         paddr_t p = paddr + i * PAGE_SIZE;
 
         uint64_t *entry = walk_page_table(root, v, levels, true, flags);
+        if (!entry) {
+            reclaim_range(root, vaddr, pages, levels);
+            lock_release(LOCK_VMM, &vmm_lock);
+            return false;
+        }
         *entry = p | flags | PAGE_PRESENT;
     }
 
@@ -223,6 +228,7 @@ static bool vmm_unmap_in(struct page_table *root, vaddr_t vaddr, size_t pages) {
         vaddr_t v = vaddr + i * PAGE_SIZE;
 
         uint64_t *entry = walk_page_table(root, v, levels, false, 0);
+        if (!entry) continue;
         *entry = 0;
         invlpg(v);
     }

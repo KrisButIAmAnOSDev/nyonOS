@@ -20,7 +20,7 @@ USER_LDFLAGS = -nostdlib -static-pie -pie -z noexecstack -T user.ld
 BINS = bin/hello bin/fdtest bin/mmtest bin/forktest bin/pipetest bin/fstest bin/fd2test bin/evtest bin/fbtest bin/devtest
 
 ifneq ($(NYONOS_MLIBC_CC),)
-BINS += bin/who bin/dsotest bin/shmtest bin/nstest bin/tlstest2 bin/demandtest bin/init bin/login bin/permtest bin/dltest bin/dynhello libtest.so bin/mmaptest bin/procfstest bin/mhello bin/sdtest bin/thrtest bin/clktest bin/proctest bin/mandel bin/exectest bin/fdprobe bin/sigtest bin/systest bin/asynctest bin/tlstest
+BINS += bin/thrkill bin/sdldemo bin/sdlcube bin/screentest2 bin/screentest bin/gfxtest bin/sdltest bin/bc bin/ztest bin/audiotest bin/cpptest bin/chmodtest bin/who bin/dsotest bin/shmtest bin/nstest bin/tlstest2 bin/demandtest bin/init bin/login bin/permtest bin/dltest bin/dynhello libtest.so bin/mmaptest bin/procfstest bin/mhello bin/sdtest bin/thrtest bin/clktest bin/proctest bin/exectest bin/fdprobe bin/sigtest bin/systest bin/asynctest bin/tlstest
 endif
 
 -include $(BINS:=.o)
@@ -49,6 +49,64 @@ bin/fdprobe: fdprobe.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 bin/dltest: dltest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -I$(CURDIR)/../abi -s $< -o $@ -lc
+
+bin/audiotest: audiotest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/screentest2: screentest2.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/screentest: screentest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/gfxtest: gfxtest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+NYONOS_CC_ALL = /home/quan/kawkaw/nyonos-toolchain/toolchain-all/bin/x86_64-nyonos-gcc
+
+bin/thrkill: thrkill.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/sdldemo: sdldemo.c $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(NYONOS_CC_ALL) --sysroot=$(DYN_SYSROOT) -O2 -L$(DYN_SYSROOT)/usr/local/lib $< -o $@ -lSDL2 -lc -lm \
+		-Wl,-dynamic-linker,/usr/lib/ld.so -Wl,-rpath,/usr/lib
+
+bin/sdlcube: sdlcube.c $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(NYONOS_CC_ALL) --sysroot=$(DYN_SYSROOT) -O2 -L$(DYN_SYSROOT)/usr/local/lib $< -o $@ -lSDL2 -lc -lm \
+		-Wl,-dynamic-linker,/usr/lib/ld.so -Wl,-rpath,/usr/lib
+
+bin/sdltest: sdltest.c $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(NYONOS_CC_ALL) --sysroot=$(DYN_SYSROOT) -O2 -L$(DYN_SYSROOT)/usr/local/lib $< -o $@ -lSDL2 -lc \
+		-Wl,-dynamic-linker,/usr/lib/ld.so -Wl,-rpath,/usr/lib
+
+bin/bc: $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	bash $(CURDIR)/../../tools/build_bc.sh > /dev/null 2>&1
+
+bin/ztest: ztest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	bash $(CURDIR)/../../tools/build_zlib.sh > /dev/null 2>&1
+
+NYONOS_CXX = /home/quan/kawkaw/nyonos-toolchain/toolchain-all/bin/x86_64-nyonos-g++
+NYONOS_CXX_STRIP = $(MLIBC_BIN_DIR)/x86_64-nyonos-strip
+
+bin/cpptest: cpptest.cpp $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(NYONOS_CXX) --sysroot=$(DYN_SYSROOT) -O2 -L$(DYN_SYSROOT)/usr/local/lib $< -o $@ \
+		-Wl,-dynamic-linker,/usr/lib/ld.so -Wl,-rpath,/usr/lib
+	$(NYONOS_CXX_STRIP) $@ -o $@.stripped && mv $@.stripped $@
+
+bin/chmodtest: chmodtest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
 
 bin/who: who.c utmp.h $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
@@ -129,10 +187,6 @@ bin/asynctest: asynctest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -I$(CURDIR)/../abi -s $< -o $@ -lc
 
-bin/mandel: mandel.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
-	mkdir -p "$(dir $@)"
-	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
-
 bin/exectest: exectest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
@@ -153,3 +207,5 @@ clean:
 	rm -rf bin *.o *.d
 
 .PHONY: all clean
+
+

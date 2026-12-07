@@ -4,13 +4,28 @@ set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 SRC="$ROOT/build/ports/tcc"
+UPSTREAM="${NYONOS_TCC_SRC:-/home/quan/kawkaw/tcc-bootstrap/tinycc-mob}"
 BIN="$HERE/tcc.bin"
 TOOLCHAIN="${NYONOS_TOOLCHAIN:-$ROOT/../nyonos-toolchain/toolchain16}"
 SYSROOT="${NYONOS_SYSROOT:-$ROOT/../nyonos-toolchain/sysroot}"
 
-if [ ! -f "$SRC/tcc.c" ]; then
-    echo "tcc: no source at $SRC" >&2
+if [ ! -x "$TOOLCHAIN/bin/x86_64-nyonos-gcc" ]; then
+    echo "tcc: no nyonOS toolchain at $TOOLCHAIN" >&2
     exit 1
+fi
+
+if [ ! -f "$UPSTREAM/tcc.c" ]; then
+    echo "tcc: no source at $UPSTREAM" >&2
+    exit 1
+fi
+
+if [ ! -f "$SRC/tcc.c" ]; then
+    mkdir -p "$ROOT/build/ports"
+    rm -rf "$SRC"
+    cp -r "$UPSTREAM" "$SRC"
+    sed -i 's/#define CONFIG_TCC_PREDEFS 1/#define CONFIG_TCC_PREDEFS 0/' "$SRC/config.h"
+    sed -i '25a #include <sys/stat.h>' "$SRC/tcc.c"
+    sed -i '/if (!s->just_deps)/a\            if (!ret \&\& s->output_type == TCC_OUTPUT_EXE)\n                chmod(s->outfile, 0755);' "$SRC/tcc.c"
 fi
 
 export PATH="$TOOLCHAIN/bin:$PATH"

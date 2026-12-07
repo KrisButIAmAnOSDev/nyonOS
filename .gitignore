@@ -10,4 +10,5 @@ toolchain16/
 build/
 tools/nano.bin
 AGENTS.md
+note.txt
 __pycache__/

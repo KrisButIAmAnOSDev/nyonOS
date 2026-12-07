@@ -1,1 +1,10 @@
 use libxcrypt instand of busyboy nyon
+
+micropython variants: minimal (in use), standard, nanbox, coverage.
+standard needs what minimal disables: sockets+ssl (no network yet), ffi (no libffi), threads (no pthread_join), btree (no berkeley db).
+termios, readline, vfs_fat/lfs would likely build - just disabled in minimal to stay small.
+custom variant idea: minimal + readline + VFS_POSIX for a better REPL without needing network.
+
+qemu sb16 is broken so idk - DSP v4.5 detected, DMA fires IRQs, but all audio backends (wav/pa/null sink) capture silence. osdev.wiki says qemu >=4.0 sb16 is broken. pc speaker wav capture worked fine though.
+
+remind to make some kind of dirver for some kind of simple gpu and some kind of change the dummy in sdl

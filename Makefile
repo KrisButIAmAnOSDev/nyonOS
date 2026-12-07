@@ -1,11 +1,11 @@
-CC = gcc
+CC = ccache gcc
 LD = ld
 JOBS ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
 ifneq ($(findstring j,$(MAKEFLAGS)),)
 else
 MAKEFLAGS += -j$(JOBS)
 endif
-CFLAGS = -g -O2 -Wall -Wextra -std=gnu11 -ffreestanding -fno-stack-protector -fno-stack-check -fno-lto -fno-PIC -ffunction-sections -fdata-sections -m64 -march=x86-64 -mabi=sysv -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel -fno-strict-aliasing -Isrc
+CFLAGS = -g -O2 -Wall -Wextra -std=gnu11 -ffreestanding -fno-stack-protector -fno-stack-check -fno-lto -fno-PIC -ffunction-sections -fdata-sections -m64 -march=x86-64 -mabi=sysv -mno-80387 -mno-mmx -mno-sse -mno-sse2 -mno-red-zone -mcmodel=kernel -fno-strict-aliasing -fsanitize=undefined -Isrc
 
 TOOLCHAIN_CC_GLOB = $(wildcard ../nyonos-toolchain/toolchain16/bin/x86_64-nyonos-gcc \
                             toolchain/toolchain16/bin/x86_64-nyonos-gcc \
@@ -42,7 +42,6 @@ QEMU_FAT_DRIVE = -drive format=raw,file=$(QEMU_FAT)
 
 QEMU = qemu-system-x86_64 -cpu $(QEMU_CPU) \
        -drive format=raw,file=nyonOS.img \
-       -drive format=raw,file=$(QEMU_EXT2) \
        $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) \
        -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
 
@@ -59,12 +58,25 @@ $(PERCPU_OFF): src/arch/x86_64/cpu/cpu.h scripts/gen_percpu_off.py
 	mkdir -p obj
 	python3 scripts/gen_percpu_off.py src $@
 
-.PHONY: all imageall kernel image run clean run-kvm run-ihatedisplay run-ihatedisplay-kvm fastfetch
+.PHONY: all imageall kernel image run clean run-kvm run-all run-ihatedisplay run-ihatedisplay-kvm fastfetch ports
 
 all: imageall
-	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img -drive format=raw,file=$(QEMU_EXT2) $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
+	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
 
-imageall: kernel user $(ASM_ABI) $(PERCPU_OFF)
+ports:
+	@python3 tools/build_nano.py > /dev/null 2>&1 || true
+	@$(MAKE) --no-print-directory fastfetch > /dev/null 2>&1 || true
+	@bash tools/build_lua.sh > /dev/null 2>&1 || true
+	@bash tools/build_tcc.sh > /dev/null 2>&1 || true
+	@bash tools/build_binutils.sh > /dev/null 2>&1 || true
+	@bash tools/build_gnumake.sh > /dev/null 2>&1 || true
+	@bash tools/build_micropython.sh > /dev/null 2>&1 || true
+	@bash tools/build_miniaudio.sh > /dev/null 2>&1 || true
+	@bash tools/build_zlib.sh > /dev/null 2>&1 || true
+	@bash tools/build_bc.sh > /dev/null 2>&1 || true
+	@bash tools/build_sdl2.sh > /dev/null 2>&1 || true
+
+imageall: kernel user $(ASM_ABI) $(PERCPU_OFF) ports
 	@NANO_BIN=$$(python3 tools/build_nano.py 2>/dev/null); \
 	FASTFETCH_BIN=$$($(MAKE) --no-print-directory fastfetch 2>/dev/null); \
 	if [ -n "$$NANO_BIN" ]; then \
@@ -82,6 +94,8 @@ bin/$(OUTPUT): $(OBJ) linker.ld
 obj/%.c.o: %.c
 	mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
+
+obj/src/kernel/debug/ubsan.c.o: CFLAGS := $(filter-out -fsanitize=undefined,$(CFLAGS))
 
 obj/%.s.o: %.s $(ASM_ABI) $(PERCPU_OFF)
 	mkdir -p "$(dir $@)"
@@ -109,13 +123,19 @@ run:
 	$(MAKE) clean
 	$(MAKE) kernel user $(ASM_ABI) $(PERCPU_OFF)
 	./build.sh
-	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img -drive format=raw,file=$(QEMU_EXT2) $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
+	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
 
 run-kvm:
 	$(MAKE) run QEMU_KVM=-enable-kvm
 
+run-all:
+	$(MAKE) clean
+	$(MAKE) kernel user $(ASM_ABI) $(PERCPU_OFF)
+	./build.sh
+	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -nic none -device rtl8139,netdev=n1 -netdev user,id=n1 -device AC97 -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
+
 run-ihatedisplay: image
-	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img -drive format=raw,file=$(QEMU_EXT2) $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us -display none
+	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us -display none
 
 run-ihatedisplay-kvm:
 	$(MAKE) run-ihatedisplay QEMU_KVM=-enable-kvm
