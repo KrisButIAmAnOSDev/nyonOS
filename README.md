@@ -2,7 +2,7 @@
 
 ![A unstable not-usable x86_64 hobby OS kernel written from scratch. Boots via Limine on BIOS/UEFI with idk](images/logo.png)
 
-super unstable x86_64 hobby os
+super unstable not usable half-baked shitty x86_64 hobby os
 
 ## Features
 
@@ -10,7 +10,7 @@ super unstable x86_64 hobby os
 - **Mutitasking (premitive)** with synchronization too
 - **Fat 16 and ext2 filesystem** both read and witre works
 - **VGA framebuffer rendering** with 8x16 font (from `kbd` package, GPL-3.0)
-- **elf loader (working!!!)** yea its working
+- **networking (RTL8139)** i hope it works
 - **mlibc ruuning (mlibc port ig?)** its running 
 - **Working tiny c compiler,sdl2,lua and micropython port!** gotta port even more
 - **maybe Working pc speaker,sb16 (cant test) and ac97 dirver**
