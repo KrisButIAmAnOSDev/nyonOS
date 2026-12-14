@@ -21,6 +21,9 @@ uint16_t net_checksum_pseudo(uint32_t src, uint32_t dst, uint8_t proto,
 
 void net_init(void);
 void net_rx(const void *frame, uint32_t len);
+void net_process(void);
+void net_lock_enter(void);
+void net_lock_leave(void);
 void net_arp_request(uint32_t ip);
 void net_ping_gateway(void);
 void net_poll(uint64_t ticks);

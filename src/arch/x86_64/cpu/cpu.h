@@ -69,6 +69,7 @@ struct percpu {
     uint32_t held_mask;
     uint32_t lock_depth;
     uint32_t preempt_count;
+    uint64_t lock_flags[8];
 
     uint64_t copy_abort;
     bool copy_active;

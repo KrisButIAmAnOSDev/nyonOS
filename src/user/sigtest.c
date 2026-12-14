@@ -36,6 +36,14 @@ static void ck_true(int v) {
 static volatile int got_hup;
 static volatile int got_term;
 
+static void reset_term_handler(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = SIG_DFL;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGTERM, &sa, 0);
+}
+
 static void on_hup(int s) {
     (void)s;
     got_hup = 1;
@@ -100,6 +108,7 @@ static int test_kill_invalid(void) {
 }
 
 static int test_stop_cont(void) {
+    reset_term_handler();
     pid_t p = fork();
     if (p == 0) {
         for (;;) sched_yield();
@@ -131,6 +140,7 @@ static int test_stop_blocked_unblocked(void) {
     sigemptyset(&set);
     sigaddset(&set, SIGTSTP);
     ck(sigprocmask(SIG_BLOCK, &set, &old), 0);
+    reset_term_handler();
 
     pid_t p = fork();
     if (p == 0) {

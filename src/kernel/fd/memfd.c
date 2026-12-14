@@ -3,6 +3,7 @@
 #include "kernel/fd/memfd.h"
 #include "kernel/mm/heap/heap.h"
 #include "kernel/sync/preempt.h"
+#include "kernel/sync/sync.h"
 #include "kernel/multitask/task.h"
 #include "kernel/uaccess/uaccess.h"
 #include "abi/abi.h"
@@ -13,12 +14,16 @@ struct memfd {
     size_t size;
     size_t cap;
     uint64_t off;
+    spinlock_t lock;
 };
 
 static int memfd_grow(struct memfd *mf, size_t need) {
     if (need <= mf->cap) return 0;
     size_t cap = mf->cap ? mf->cap : 64;
-    while (cap < need) cap <<= 1;
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) return FD_ENOMEM;
+        cap <<= 1;
+    }
     uint8_t *nd = (uint8_t *)krealloc(mf->data, cap);
     if (!nd) return FD_ENOMEM;
     memset(nd + mf->cap, 0, cap - mf->cap);
@@ -30,24 +35,42 @@ static int memfd_grow(struct memfd *mf, size_t need) {
 static int64_t memfd_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t off) {
     (void)off;
     struct memfd *mf = (struct memfd *)o;
-    if (mf->off >= mf->size) return 0;
+    uint64_t flags;
+    spin_lock_irqsave(&mf->lock, &flags);
+    if (mf->off >= mf->size) {
+        spin_unlock_irqrestore(&mf->lock, flags);
+        return 0;
+    }
     size_t n = len;
     if (n > mf->size - mf->off) n = mf->size - mf->off;
-    if (!copyout(ubuf, mf->data + mf->off, n)) return FD_EFAULT;
-    mf->off += n;
-    return (int64_t)n;
+    bool ok = copyout(ubuf, mf->data + mf->off, n);
+    if (ok) mf->off += n;
+    spin_unlock_irqrestore(&mf->lock, flags);
+    return ok ? (int64_t)n : FD_EFAULT;
 }
 
 static int64_t memfd_write_at(struct kobject *o, const void *ubuf, uint32_t len, uint64_t off) {
     (void)off;
     struct memfd *mf = (struct memfd *)o;
+    uint64_t flags;
+    spin_lock_irqsave(&mf->lock, &flags);
+    if ((uint64_t)len > SIZE_MAX - mf->off) {
+        spin_unlock_irqrestore(&mf->lock, flags);
+        return FD_EINVAL;
+    }
     int r = memfd_grow(mf, mf->off + len);
-    if (r) return r;
-    if (!copyin(mf->data + mf->off, ubuf, len)) return FD_EFAULT;
-    mf->off += len;
-    if (mf->off > mf->size) mf->size = mf->off;
-    poll_notify();
-    return (int64_t)len;
+    if (r) {
+        spin_unlock_irqrestore(&mf->lock, flags);
+        return r;
+    }
+    bool ok = copyin(mf->data + mf->off, ubuf, len);
+    if (ok) {
+        mf->off += len;
+        if (mf->off > mf->size) mf->size = mf->off;
+    }
+    spin_unlock_irqrestore(&mf->lock, flags);
+    if (ok) poll_notify();
+    return ok ? (int64_t)len : FD_EFAULT;
 }
 
 static int64_t memfd_lseek(struct kobject *o, int64_t off, int whence) {
@@ -108,13 +131,20 @@ int memfd_create(uint32_t flags, uint16_t *out_flags) {
 
 int memfd_truncate(void *obj, uint64_t len) {
     struct memfd *mf = (struct memfd *)obj;
+    uint64_t flags;
+    spin_lock_irqsave(&mf->lock, &flags);
     if (len > mf->cap) {
         int r = memfd_grow(mf, len);
-        if (r) return r;
+        if (r) {
+            spin_unlock_irqrestore(&mf->lock, flags);
+            return r;
+        }
     }
-    if (mf->size > len) mf->size = len;
+    if (mf->size > len) memset(mf->data + len, 0, mf->size - len);
     else memset(mf->data + mf->size, 0, len - mf->size);
+    mf->size = len;
     if (mf->off > mf->size) mf->off = mf->size;
+    spin_unlock_irqrestore(&mf->lock, flags);
     poll_notify();
     return 0;
 }

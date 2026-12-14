@@ -38,16 +38,28 @@ void mount_ns_unref(struct mount_ns *ns) {
 #define mount_count (current_ns()->mount_count)
 #define vfs_default_ops (current_ns()->default_ops)
 
-#define VFS_PATH_CACHE_SIZE 128
+static bool path_dirs_searchable(const char *path, struct task *t);
+
+static int vfs_path_searchable(const char *path) {
+    struct task *t = task_current();
+    if (t && t->euid != 0 && path && path[0] == '/' && !path_dirs_searchable(path, t))
+        return ABI_EACCES;
+    return 0;
+}
+
+#define VFS_PATH_CACHE_SIZE 64
 
 typedef struct {
     bool used;
     char path[FS_PATH_MAX];
     fs_node_t node;
+    struct mount_ns *ns;
 } vfs_path_entry_t;
 
 static vfs_path_entry_t vfs_path_cache[VFS_PATH_CACHE_SIZE];
 static spinlock_t vfs_path_lock = SPINLOCK_INIT;
+static spinlock_t vfs_mount_lock = SPINLOCK_INIT;
+static uint32_t vfs_path_victim;
 
 void vfs_path_flush(void) {
     spin_lock(&vfs_path_lock);
@@ -57,10 +69,11 @@ void vfs_path_flush(void) {
 
 static bool vfs_path_get(const char *path, fs_node_t *out) {
     if (!path || !out) return false;
+    struct mount_ns *ns = current_ns();
     spin_lock(&vfs_path_lock);
     for (uint32_t i = 0; i < VFS_PATH_CACHE_SIZE; i++) {
         vfs_path_entry_t *e = &vfs_path_cache[i];
-        if (e->used && !strcmp(e->path, path)) {
+        if (e->used && e->ns == ns && !strcmp(e->path, path)) {
             *out = e->node;
             spin_unlock(&vfs_path_lock);
             return true;
@@ -74,10 +87,11 @@ static void vfs_path_put(const char *path, const fs_node_t *node) {
     if (!path || !node) return;
     size_t n = strlen(path);
     if (n >= FS_PATH_MAX) return;
+    struct mount_ns *ns = current_ns();
     spin_lock(&vfs_path_lock);
     for (uint32_t i = 0; i < VFS_PATH_CACHE_SIZE; i++) {
         vfs_path_entry_t *e = &vfs_path_cache[i];
-        if (e->used && !strcmp(e->path, path)) {
+        if (e->used && e->ns == ns && !strcmp(e->path, path)) {
             e->node = *node;
             spin_unlock(&vfs_path_lock);
             return;
@@ -88,11 +102,17 @@ static void vfs_path_put(const char *path, const fs_node_t *node) {
         if (!e->used) {
             memcpy(e->path, path, n + 1);
             e->node = *node;
+            e->ns = ns;
             e->used = true;
             spin_unlock(&vfs_path_lock);
             return;
         }
     }
+    vfs_path_entry_t *e = &vfs_path_cache[vfs_path_victim++ % VFS_PATH_CACHE_SIZE];
+    memcpy(e->path, path, n + 1);
+    e->node = *node;
+    e->ns = ns;
+    e->used = true;
     spin_unlock(&vfs_path_lock);
 }
 
@@ -110,16 +130,23 @@ bool vfs_set_default(const struct fs_ops *ops) {
 }
 
 bool vfs_mount(const char *prefix, const struct fs_ops *ops) {
-    if (mount_count >= VFS_MAX_MOUNTS || !prefix || !ops) return false;
+    if (!prefix || !ops) return false;
     size_t n = strlen(prefix);
     while (n > 1 && prefix[n - 1] == '/') n--;
     if (n == 0 || (n == 1 && prefix[0] == '/')) return false;
     if (n >= FS_MAX_NAME) return false;
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_mount_lock, &flags);
+    if (mount_count >= VFS_MAX_MOUNTS) {
+        spin_unlock_irqrestore(&vfs_mount_lock, flags);
+        return false;
+    }
     memcpy(mounts[mount_count].prefix, prefix, n);
     mounts[mount_count].prefix[n] = 0;
     mounts[mount_count].plen = n;
     mounts[mount_count].ops = ops;
     mount_count++;
+    spin_unlock_irqrestore(&vfs_mount_lock, flags);
     vfs_path_flush();
     return true;
 }
@@ -131,6 +158,9 @@ bool vfs_lookup(const char *path, fs_node_t *out) {
 
     size_t best = 0;
     int best_i = -1;
+    const struct fs_ops *mops = NULL;
+    uint64_t mflags;
+    spin_lock_irqsave(&vfs_mount_lock, &mflags);
     for (uint32_t i = 0; i < mount_count; i++) {
         size_t L = mounts[i].plen;
         if (path_has_prefix(path, mounts[i].prefix, L)) {
@@ -140,10 +170,12 @@ bool vfs_lookup(const char *path, fs_node_t *out) {
             }
         }
     }
+    if (best_i >= 0) mops = mounts[best_i].ops;
+    spin_unlock_irqrestore(&vfs_mount_lock, mflags);
 
     bool ok;
-    if (best_i >= 0) {
-        ok = mounts[best_i].ops->lookup(path + best, out);
+    if (best_i >= 0 && mops) {
+        ok = mops->lookup(path + best, out);
     } else if (vfs_default_ops && vfs_default_ops->lookup) {
         ok = vfs_default_ops->lookup(path, out);
     } else {
@@ -195,6 +227,11 @@ bool vfs_iterate(const fs_node_t *dir, uint32_t index, fs_node_t *out) {
         out->dir_index = 0;
         out->ops = mounts[m].ops;
         out->dev_id = 0;
+        out->mode = 0755;
+        out->uid = 0;
+        out->gid = 0;
+        out->mode_valid = true;
+        out->cache_key = 0;
         return true;
     }
 
@@ -230,6 +267,8 @@ int vfs_resize(fs_node_t *node, uint32_t size) {
 static int vfs_mount_for(const char *path, const struct fs_ops **ops_out) {
     size_t best = 0;
     int best_i = -1;
+    uint64_t flags;
+    spin_lock_irqsave(&vfs_mount_lock, &flags);
     for (uint32_t i = 0; i < mount_count; i++) {
         size_t L = mounts[i].plen;
         if (path_has_prefix(path, mounts[i].prefix, L)) {
@@ -239,12 +278,10 @@ static int vfs_mount_for(const char *path, const struct fs_ops **ops_out) {
             }
         }
     }
+    if (best_i >= 0) *ops_out = mounts[best_i].ops;
+    spin_unlock_irqrestore(&vfs_mount_lock, flags);
 
-    if (best_i >= 0) {
-        *ops_out = mounts[best_i].ops;
-        return (int)best;
-    }
-
+    if (best_i >= 0) return (int)best;
     if (vfs_default_ops) {
         *ops_out = vfs_default_ops;
         return 0;
@@ -254,6 +291,7 @@ static int vfs_mount_for(const char *path, const struct fs_ops **ops_out) {
 
 bool vfs_lstat(const char *path, fs_node_t *out) {
     if (!path || !out) return false;
+    if (vfs_path_searchable(path)) return false;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops) return false;
@@ -262,101 +300,121 @@ bool vfs_lstat(const char *path, fs_node_t *out) {
 }
 
 int vfs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid) {
+    int pr = vfs_path_searchable(path);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
-    if (strip < 0 || !ops || !ops->create) return -ABI_ENOENT;
+    if (strip < 0 || !ops || !ops->create) return ABI_ENOENT;
     int r = ops->create(path + strip, out, mode, uid, gid);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_mkdir(const char *path, fs_node_t *out) {
+    int pr = vfs_path_searchable(path);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
-    if (strip < 0 || !ops || !ops->mkdir) return -ABI_ENOENT;
+    if (strip < 0 || !ops || !ops->mkdir) return ABI_ENOENT;
     int r = ops->mkdir(path + strip, out);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_unlink(const char *path) {
+    int pr = vfs_path_searchable(path);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
-    if (strip < 0 || !ops || !ops->unlink) return -ABI_ENOENT;
+    if (strip < 0 || !ops || !ops->unlink) return ABI_ENOENT;
     int r = ops->unlink(path + strip);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_rmdir(const char *path) {
+    int pr = vfs_path_searchable(path);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
-    if (strip < 0 || !ops || !ops->rmdir) return -ABI_ENOENT;
+    if (strip < 0 || !ops || !ops->rmdir) return ABI_ENOENT;
     int r = ops->rmdir(path + strip);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_utimens(const char *path, int64_t atime, int64_t mtime) {
+    int pr = vfs_path_searchable(path);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
-    if (strip < 0 || !ops || !ops->utimens) return -ABI_EROFS;
+    if (strip < 0 || !ops || !ops->utimens) return ABI_EROFS;
     int r = ops->utimens(path + strip, atime, mtime);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_node_utimens(fs_node_t *node, int64_t atime, int64_t mtime) {
-    if (!node || !node->ops || !node->ops->node_utimens) return -ABI_EROFS;
+    if (!node || !node->ops || !node->ops->node_utimens) return ABI_EROFS;
     int r = node->ops->node_utimens(node, atime, mtime);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_link(const char *oldpath, const char *newpath) {
+    int pr = vfs_path_searchable(oldpath);
+    if (pr) return pr;
+    pr = vfs_path_searchable(newpath);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(newpath, &ops);
-    if (strip < 0 || !ops || !ops->link) return -ABI_EXDEV;
+    if (strip < 0 || !ops || !ops->link) return ABI_EXDEV;
     int r = ops->link(oldpath, newpath + strip);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_rename(const char *oldpath, const char *newpath) {
+    int pr = vfs_path_searchable(oldpath);
+    if (pr) return pr;
+    pr = vfs_path_searchable(newpath);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     const struct fs_ops *nops = NULL;
     int ostrip = vfs_mount_for(oldpath, &ops);
     int nstrip = vfs_mount_for(newpath, &nops);
-    if (ostrip < 0 || nstrip < 0 || !ops || !ops->rename) return -ABI_EXDEV;
-    if (ops != nops) return -ABI_EXDEV;
+    if (ostrip < 0 || nstrip < 0 || !ops || !ops->rename) return ABI_EXDEV;
+    if (ops != nops) return ABI_EXDEV;
     int r = ops->rename(oldpath + ostrip, newpath + nstrip);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_chown(const char *path, int uid, int gid) {
+    int pr = vfs_path_searchable(path);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
-    if (strip < 0 || !ops || !ops->chown) return -ABI_EROFS;
+    if (strip < 0 || !ops || !ops->chown) return ABI_EROFS;
     fs_node_t node;
-    if (!ops->lookup(path + strip, &node)) return -ABI_ENOENT;
+    if (!ops->lookup(path + strip, &node)) return ABI_ENOENT;
     int r = ops->chown(&node, uid, gid);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_node_chown(fs_node_t *node, int uid, int gid) {
-    if (!node || !node->ops || !node->ops->chown) return -ABI_EROFS;
+    if (!node || !node->ops || !node->ops->chown) return ABI_EROFS;
     int r = node->ops->chown(node, uid, gid);
     if (r == 0) vfs_path_flush();
     return r;
 }
 
 int vfs_statfs(fs_statfs_t *out) {
-    if (!out) return -ABI_EINVAL;
+    if (!out) return ABI_EINVAL;
     memset(out, 0, sizeof(*out));
     if (vfs_default_ops && vfs_default_ops->statfs) return vfs_default_ops->statfs(out);
-    return -ABI_ENOSYS;
+    return ABI_ENOSYS;
 }
 
 int fs_node_opened(const fs_node_t *node) {
@@ -522,6 +580,7 @@ bool fs_sync(void) {
 
 bool vfs_readlink(const char *path, char *buf, uint32_t size) {
     if (!path || !buf || !size) return false;
+    if (vfs_path_searchable(path)) return false;
 
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
@@ -531,14 +590,16 @@ bool vfs_readlink(const char *path, char *buf, uint32_t size) {
 }
 
 int vfs_symlink(const char *target, const char *path) {
+    int pr = vfs_path_searchable(path);
+    if (pr) return pr;
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
-    if (strip < 0 || !ops || !ops->symlink) return -ABI_EOPNOTSUPP;
+    if (strip < 0 || !ops || !ops->symlink) return ABI_EOPNOTSUPP;
     return ops->symlink(target, path + strip, NULL);
 }
 
 int fs_symlink(const char *target, const char *path) {
-    if (!target || !path) return -ABI_EINVAL;
+    if (!target || !path) return ABI_EINVAL;
     return vfs_symlink(target, path);
 }
 

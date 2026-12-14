@@ -9,6 +9,12 @@ src/user/*.d
 toolchain16/
 build/
 tools/nano.bin
+tools/dropbear.bin
+tools/dropbearkey.bin
+tools/dbclient.bin
+tools/dropbearconvert.bin
+tools/gcc-nyonhost/
+src/lwip/
 AGENTS.md
 note.txt
 __pycache__/

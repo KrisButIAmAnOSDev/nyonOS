@@ -23,11 +23,6 @@ static inline uint8_t inb(uint16_t port) {
 void pit_handler(struct isr_frame *frame) {
     pit_ticks++;
     {
-        extern void kprintf_flush(void);
-        extern bool kprintf_busy(void);
-        if (!kprintf_busy()) kprintf_flush();
-    }
-    {
         extern void rtl8139_poll(void);
         extern void net_poll(uint64_t ticks);
         rtl8139_poll();
@@ -80,10 +75,12 @@ void pit_sleep(uint64_t ms) {
 }
 
 uint64_t pit_ms_to_ticks(uint64_t ms) {
+    if (!pit_frequency_hz) return 0;
     return (ms * pit_frequency_hz + 999) / 1000;
 }
 
 uint64_t pit_ticks_to_ms(uint64_t ticks) {
+    if (!pit_frequency_hz) return 0;
     return (ticks * 1000) / pit_frequency_hz;
 }
 

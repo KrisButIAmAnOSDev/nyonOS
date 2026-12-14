@@ -6,7 +6,7 @@
 #include "kernel/mm/vmm/vmm.h"
 
 static volatile uint64_t *hpet_mmio;
-static uint64_t hpet_ns_per_tick;
+static uint64_t hpet_period_fs;
 static uint32_t hpet_hz;
 
 static inline uint64_t rd(uint64_t off) {
@@ -28,7 +28,12 @@ bool hpet_available(void) {
 
 uint64_t hpet_nanoseconds(void) {
     if (!hpet_mmio) return 0;
-    return (rd(HPET_COUNTER) * hpet_ns_per_tick);
+    uint64_t ticks = rd(HPET_COUNTER);
+    uint64_t ns_int = hpet_period_fs / 1000000ULL;
+    uint64_t ns_rem = hpet_period_fs % 1000000ULL;
+    uint64_t q = ticks / 1000000ULL;
+    uint64_t r = ticks % 1000000ULL;
+    return ticks * ns_int + q * ns_rem + r * ns_rem / 1000000ULL;
 }
 
 uint32_t hpet_frequency(void) {
@@ -73,7 +78,7 @@ bool hpet_init(uint32_t target_hz) {
 
     uint32_t ntimers = (uint32_t)((cap >> 8) & 0x1F) + 1;
     hpet_hz = (uint32_t)(1000000000000000ULL / period_fs);
-    hpet_ns_per_tick = period_fs / 1000000ULL;
+    hpet_period_fs = period_fs;
 
     kprintf(PRINT_SERIAL, "HPET: %u timers, %u Hz, period %llu fs at %llx "
             "cap=%llx leg=%u size=%u\n",

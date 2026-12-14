@@ -1195,6 +1195,7 @@ void shell_run(void) {
         kprintf(PRINT_SERIAL, "INIT: spawn failed\n");
         return;
     }
+    task_set_init_pid(t->pid);
 
     kprintf(PRINT_SERIAL, "INIT: pid %u started\n", t->pid);
 
@@ -1455,6 +1456,161 @@ void sysdep_test(void) {
     task_reap_now();
 
     kprintf(PRINT_SERIAL, "SYSD: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void tcp_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/TCPTEST", &node) && !fs_lookup("/BIN/tcptest", &node)) {
+        kprintf(PRINT_SERIAL, "TCP: /BIN/tcptest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "TCP: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("tcptest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "TCP: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 4000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "TCP: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void ssh_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/SSHTEST", &node) && !fs_lookup("/BIN/sshtest", &node)) {
+        kprintf(PRINT_SERIAL, "SSH: /BIN/sshtest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "SSH: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("sshtest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "SSH: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 8000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "SSH: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void pty_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/PTYTEST", &node) && !fs_lookup("/BIN/ptytest", &node)) {
+        kprintf(PRINT_SERIAL, "PTY: /BIN/ptytest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "PTY: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("ptytest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "PTY: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 8000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "PTY: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void gcc_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/GCCNTEST", &node) && !fs_lookup("/BIN/gcctest", &node)) {
+        kprintf(PRINT_SERIAL, "GCCN: /BIN/gcctest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "GCCN: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("gcctest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "GCCN: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 12000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "GCCN: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void nano_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/NANOTEST", &node) && !fs_lookup("/BIN/nanotest", &node)) {
+        kprintf(PRINT_SERIAL, "NANO: /BIN/nanotest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "NANO: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("nanotest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "NANO: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 12000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "NANO: program exited: ");
     kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
     kprintchar('\n', PRINT_SERIAL);
 }
@@ -1814,7 +1970,7 @@ void dev_test(void) {
         "close zero",
         "open /dev/null WRONLY", "write null returns 2", "close null",
         "open /dev/fb0 RDONLY", "read fb returns 4", "close fb",
-        "open /dev O_DIRECTORY", "iterate returns 10 entries", "saw INPUT entry",
+        "open /dev O_DIRECTORY", "iterate returns 12 entries", "saw INPUT entry",
         "close dev",
         "open /dev/urandom", "read urandom 16 bytes", "close urandom",
         "open /dev/random", "read random 16 bytes", "close random",

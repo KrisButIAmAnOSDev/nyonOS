@@ -55,7 +55,7 @@ typedef struct {
 static ext2_fs_t e2;
 static spinlock_t e2_lock = SPINLOCK_INIT;
 
-#define E2_INODE_CACHE_SIZE 512
+#define E2_INODE_CACHE_SIZE 256
 #define E2_MAX_GROUPS       512
 
 typedef struct {
@@ -116,25 +116,22 @@ static bool e2_read_block(uint32_t block, void *buf) {
     return block_read(e2.dev, lba, sectors, buf);
 }
 
-static uint32_t e2_icache_blk[MAX_CPUS];
-static uint8_t e2_icache_data[MAX_CPUS][EXT2_BLOCK_MAX];
+static uint32_t e2_icache_blk;
+static uint8_t e2_icache_data[EXT2_BLOCK_MAX];
 
 static bool e2_indirect_block(uint32_t block, uint8_t *dst) {
-    uint32_t id = cpu_id();
-    if (id >= MAX_CPUS) id = 0;
-    if (block && e2_icache_blk[id] == block) {
-        memcpy(dst, e2_icache_data[id], e2.block_size);
+    if (block && e2_icache_blk == block) {
+        memcpy(dst, e2_icache_data, e2.block_size);
         return true;
     }
     if (!e2_read_block(block, dst)) return false;
-    memcpy(e2_icache_data[id], dst, e2.block_size);
-    e2_icache_blk[id] = block;
+    memcpy(e2_icache_data, dst, e2.block_size);
+    e2_icache_blk = block;
     return true;
 }
 
 static void e2_indirect_invalidate(uint32_t block) {
-    for (uint32_t id = 0; id < MAX_CPUS; id++)
-        if (e2_icache_blk[id] == block) e2_icache_blk[id] = 0;
+    if (e2_icache_blk == block) e2_icache_blk = 0;
 }
 
 static bool e2_read_at(uint64_t off, void *buf, uint32_t len) {
@@ -263,15 +260,13 @@ static uint32_t e2_group_first_block(uint32_t g) {
 
 static uint8_t e2_bm_buf[8192];
 
-static struct { uint32_t blk; uint8_t data[EXT2_BLOCK_MAX]; } e2_bmcache[MAX_CPUS];
+static struct { uint32_t blk; uint8_t data[EXT2_BLOCK_MAX]; } e2_bmcache;
 
 static uint8_t *e2_bitmap_block(uint32_t block) {
-    uint32_t id = cpu_id();
-    if (id >= MAX_CPUS) id = 0;
-    if (e2_bmcache[id].blk == block) return e2_bmcache[id].data;
-    if (!e2_read_block(block, e2_bmcache[id].data)) return NULL;
-    e2_bmcache[id].blk = block;
-    return e2_bmcache[id].data;
+    if (e2_bmcache.blk == block) return e2_bmcache.data;
+    if (!e2_read_block(block, e2_bmcache.data)) return NULL;
+    e2_bmcache.blk = block;
+    return e2_bmcache.data;
 }
 
 static bool e2_bitmap_load(uint32_t bitmap_block, uint32_t bits) {
@@ -762,12 +757,14 @@ static bool e2_find_cb(void *vctx, uint32_t ino, uint8_t ftype, const char *name
     return true;
 }
 
+static bool e2_dir_find(const fs_node_t *dir, const char *name, uint32_t *out_ino,
+                         uint32_t *out_block, uint32_t *out_off);
+
 static bool e2_lookup_locked(const char *path, fs_node_t *out) {
     if (!e2.mounted || !path || !out) return false;
 
     fs_node_t cur;
     if (!e2_node_from_inode(EXT2_ROOT_INODE, "/", &cur)) return false;
-    uint32_t parent = EXT2_ROOT_INODE;
 
     char curpath[FS_PATH_MAX];
     curpath[0] = '/';
@@ -799,7 +796,15 @@ static bool e2_lookup_locked(const char *path, fs_node_t *out) {
 
             if (comp[0] == '.' && comp[1] == 0) continue;
             if (comp[0] == '.' && comp[1] == '.' && comp[2] == 0) {
-                if (!e2_node_from_inode(parent, "/", &cur)) return false;
+                if (!cur.is_dir) return false;
+                uint32_t up = 0;
+                if (!e2_dir_find(&cur, "..", &up, NULL, NULL)) return false;
+                if (!e2_node_from_inode(up, "/", &cur)) return false;
+                uint32_t cn = 0;
+                while (curpath[cn] && cn < FS_PATH_MAX - 1) cn++;
+                while (cn > 1 && curpath[cn - 1] != '/') cn--;
+                if (cn > 1) cn--;
+                curpath[cn] = 0;
                 continue;
             }
 
@@ -811,7 +816,6 @@ static bool e2_lookup_locked(const char *path, fs_node_t *out) {
             e2_scan_dir(&cur, e2_find_cb, &ctx);
             if (!ctx.found) return false;
 
-            parent = cur.cluster;
             if (!e2_node_from_inode(ctx.ino, comp, &cur)) return false;
 
             uint16_t mode = 0;
@@ -852,7 +856,6 @@ static bool e2_lookup_locked(const char *path, fs_node_t *out) {
                 while (work[wn]) wn++;
 
                 if (!e2_node_from_inode(EXT2_ROOT_INODE, "/", &cur)) return false;
-                parent = EXT2_ROOT_INODE;
                 curpath[0] = '/';
                 curpath[1] = 0;
                 restart = true;
@@ -2288,7 +2291,7 @@ bool ext2_mount(block_device_t *dev) {
 
     e2.mounted = true;
 
-    for (uint32_t id = 0; id < MAX_CPUS; id++) e2_icache_blk[id] = 0;
+    e2_icache_blk = 0;
 
     memset(e2_inode_cache, 0, sizeof e2_inode_cache);
     memset(e2_gd_dirty, 0, sizeof e2_gd_dirty);

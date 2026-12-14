@@ -48,38 +48,42 @@ static bool pcache_load(struct pcache_file *c) {
     memset(c->phys, 0, sizeof(paddr_t) * npages);
     memset(c->dirty, 0, npages);
     c->npages = npages;
+    c->loaded = true;
+    return true;
+}
 
-    for (uint32_t i = 0; i < npages; i++) {
-        paddr_t p;
-        { pmm_set_tag(PMM_TAG_CACHE); bool __g = pmm_alloc(&p, 1); pmm_set_tag(PMM_TAG_NONE); if (!__g) {
-            for (uint32_t j = 0; j < i; j++) pmm_free(c->phys[j], 1);
-            kfree(c->phys);
-            kfree(c->dirty);
-            c->phys = NULL;
-            c->dirty = NULL;
-            c->npages = 0;
+bool pcache_ensure_page(struct pcache_file *c, uint32_t idx) {
+    if (!c || !c->loaded || !c->phys || idx >= c->npages) return false;
+    lock_acquire(LOCK_PCACHE, &pcache_lock);
+    paddr_t existing = c->phys[idx];
+    lock_release(LOCK_PCACHE, &pcache_lock);
+    if (existing) return true;
+
+    paddr_t p;
+    { pmm_set_tag(PMM_TAG_CACHE); bool got = pmm_alloc(&p, 1); pmm_set_tag(PMM_TAG_NONE);
+      if (!got) return false; }
+    uint8_t *dst = (uint8_t *)(vmm_hhdm_offset + p);
+    memset(dst, 0, PAGE_SIZE);
+    uint64_t off = (uint64_t)idx * PAGE_SIZE;
+    uint64_t left = c->size > off ? c->size - off : 0;
+    if (left) {
+        uint32_t chunk = left > PAGE_SIZE ? PAGE_SIZE : (uint32_t)left;
+        if (!fs_node_read(&c->node, (uint32_t)off, dst, chunk)) {
+            pmm_free(p, 1);
             return false;
-        }}
-        c->phys[i] = p;
-        uint8_t *dst = (uint8_t *)(vmm_hhdm_offset + p);
-        memset(dst, 0, PAGE_SIZE);
-        uint64_t off = (uint64_t)i * PAGE_SIZE;
-        uint64_t left = c->size > off ? c->size - off : 0;
-        if (left) {
-            uint32_t chunk = left > PAGE_SIZE ? PAGE_SIZE : (uint32_t)left;
-            if (!fs_node_read(&c->node, (uint32_t)off, dst, chunk)) {
-                for (uint32_t j = 0; j <= i; j++) pmm_free(c->phys[j], 1);
-                kfree(c->phys);
-                kfree(c->dirty);
-                c->phys = NULL;
-                c->dirty = NULL;
-                c->npages = 0;
-                return false;
-            }
         }
     }
 
-    c->loaded = true;
+    lock_acquire(LOCK_PCACHE, &pcache_lock);
+    if (!c->phys || idx >= c->npages || (c->phys[idx] && c->phys[idx] != p)) {
+        bool raced = c->phys && idx < c->npages && c->phys[idx];
+        lock_release(LOCK_PCACHE, &pcache_lock);
+        if (raced) { pmm_free(p, 1); return true; }
+        pmm_free(p, 1);
+        return false;
+    }
+    c->phys[idx] = p;
+    lock_release(LOCK_PCACHE, &pcache_lock);
     return true;
 }
 
@@ -203,9 +207,11 @@ void pcache_write_through(fs_node_t *node, uint32_t offset, const void *buf, uin
             if (idx >= c->npages) break;
             uint32_t chunk = PAGE_SIZE - boff;
             if (chunk > left) chunk = left;
-            uint8_t *dst = (uint8_t *)(vmm_hhdm_offset + c->phys[idx]);
-            memcpy(dst + boff, src, chunk);
-            c->dirty[idx] = 1;
+            if (c->phys[idx]) {
+                uint8_t *dst = (uint8_t *)(vmm_hhdm_offset + c->phys[idx]);
+                memcpy(dst + boff, src, chunk);
+                c->dirty[idx] = 1;
+            }
             src += chunk;
             pos += chunk;
             left -= chunk;

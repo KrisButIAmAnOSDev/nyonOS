@@ -49,6 +49,7 @@ bool vmm_map_user(struct page_table *root, vaddr_t vaddr, paddr_t paddr, size_t 
 bool vmm_map_user_exec(struct page_table *root, vaddr_t vaddr, paddr_t paddr, size_t pages, uint64_t flags);
 bool vmm_map_user_lent(struct page_table *root, vaddr_t vaddr, paddr_t paddr, size_t pages, uint64_t flags);
 bool vmm_unmap_from(struct page_table *root, vaddr_t vaddr, size_t pages);
+void vmm_shootdown_ack(void);
 bool vmm_unmap_keep(struct page_table *root, vaddr_t vaddr, size_t pages);
 uint64_t vmm_query_in(struct page_table *root, vaddr_t vaddr);
 

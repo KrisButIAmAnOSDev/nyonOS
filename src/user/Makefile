@@ -20,7 +20,7 @@ USER_LDFLAGS = -nostdlib -static-pie -pie -z noexecstack -T user.ld
 BINS = bin/hello bin/fdtest bin/mmtest bin/forktest bin/pipetest bin/fstest bin/fd2test bin/evtest bin/fbtest bin/devtest
 
 ifneq ($(NYONOS_MLIBC_CC),)
-BINS += bin/thrkill bin/sdldemo bin/sdlcube bin/screentest2 bin/screentest bin/gfxtest bin/sdltest bin/bc bin/ztest bin/audiotest bin/cpptest bin/chmodtest bin/who bin/dsotest bin/shmtest bin/nstest bin/tlstest2 bin/demandtest bin/init bin/login bin/permtest bin/dltest bin/dynhello libtest.so bin/mmaptest bin/procfstest bin/mhello bin/sdtest bin/thrtest bin/clktest bin/proctest bin/exectest bin/fdprobe bin/sigtest bin/systest bin/asynctest bin/tlstest
+BINS += bin/thrkill bin/sdldemo bin/sdlcube bin/screentest2 bin/screentest bin/gfxtest bin/sdltest bin/bc bin/ztest bin/audiotest bin/cpptest bin/chmodtest bin/who bin/dsotest bin/shmtest bin/nstest bin/tlstest2 bin/demandtest bin/init bin/login bin/permtest bin/dltest bin/dynhello libtest.so bin/mmaptest bin/procfstest bin/mhello bin/sdtest bin/thrtest bin/clktest bin/proctest bin/exectest bin/fdprobe bin/sigtest bin/systest bin/asynctest bin/tlstest bin/tcptest bin/sshtest bin/ptytest bin/gcctest bin/nanotest
 endif
 
 -include $(BINS:=.o)
@@ -43,6 +43,26 @@ bin/mhello: mlibc_hello.c $(MLIBC_LD) $(MLIBC_LD_LINK)
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
 
 bin/fdprobe: fdprobe.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/tcptest: tcptest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/sshtest: sshtest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/ptytest: ptytest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/gcctest: gcctest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/nanotest: nanotest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
 
@@ -89,7 +109,7 @@ bin/sdltest: sdltest.c $(MLIBC_LD_LINK)
 
 bin/bc: $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
-	bash $(CURDIR)/../../tools/build_bc.sh > /dev/null 2>&1
+	timeout 240 bash $(CURDIR)/../../tools/build_bc.sh > /dev/null 2>&1
 
 bin/ztest: ztest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"

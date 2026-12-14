@@ -40,6 +40,7 @@ struct pcache_map {
 
 void pcache_init(void);
 struct pcache_file *pcache_acquire(fs_node_t *node);
+bool pcache_ensure_page(struct pcache_file *c, uint32_t idx);
 void pcache_release(struct pcache_file *c);
 bool pcache_writeback(struct pcache_file *c);
 void pcache_write_through(fs_node_t *node, uint32_t offset, const void *buf, uint32_t len);

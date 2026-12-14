@@ -113,6 +113,10 @@ static void dump_stack(uint64_t rsp) {
 
 static void dump_task(void) {
     struct task *t = task_current();
+    if (!t) {
+        kprintf(PRINT_BOTH, "--- CURRENT TASK --- none\n");
+        return;
+    }
     kprintf(PRINT_BOTH, "--- CURRENT TASK ---\n  name=");
     kprintf(PRINT_BOTH, "%s", t->name ? t->name : "?");
     kprintf(PRINT_BOTH, "  in_use=");
@@ -136,11 +140,14 @@ static void dump_task(void) {
 
 void panic_dump_regs(struct panic_context* ctx) {
     {
-        extern void kprintf_flush(void);
-        kprintf_flush();
+        extern void kprintf_flush_locked(void);
+        kprintf_flush_locked();
     }
     struct isr_frame* f = &ctx->frame;
-    struct limine_framebuffer* fb_ptr = framebuffer_request.response ? framebuffer_request.response->framebuffers[0] : NULL;
+    struct limine_framebuffer* fb_ptr = (framebuffer_request.response &&
+        framebuffer_request.response->framebuffer_count > 0 &&
+        framebuffer_request.response->framebuffers[0])
+        ? framebuffer_request.response->framebuffers[0] : NULL;
     volatile uint32_t* fb = fb_ptr ? (volatile uint32_t*)fb_ptr->address : NULL;
     uint32_t width = fb_ptr ? fb_ptr->width : 0;
     uint32_t height = fb_ptr ? fb_ptr->height : 0;
@@ -209,6 +216,7 @@ void panic_dump_regs(struct panic_context* ctx) {
     if (ctx->has_pf) dump_pf(ctx, f->error_code);
     dump_stack(ctx->rsp_at_panic);
     dump_task();
+    __asm__ volatile("cli" ::: "memory");
     for (;;) __asm__ volatile("hlt");
 }
 
@@ -255,6 +263,7 @@ void panic_assert(const char* msg) {
 
     panic_dump_regs(&ctx);
 
+    __asm__ volatile("cli" ::: "memory");
     for (;;) __asm__ volatile("hlt");
 }
 

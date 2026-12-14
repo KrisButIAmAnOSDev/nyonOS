@@ -43,6 +43,11 @@ int main(int argc, char **argv) {
 
     res_reset_pending(res);
 
+    struct sys_sigaction ign;
+    memset(&ign, 0, sizeof ign);
+    ign.handler = ABI_SIG_IGN;
+    sys_sigaction(ABI_SIGPIPE, &ign, 0);
+
     char buf[256];
     int p[2];
 

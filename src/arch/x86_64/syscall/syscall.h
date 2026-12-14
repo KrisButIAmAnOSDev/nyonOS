@@ -41,6 +41,7 @@
 #define SYS_E2BIG   ABI_E2BIG
 #define SYS_ELOOP   ABI_ELOOP
 #define SYS_ENOEXEC ABI_ENOEXEC
+#define SYS_EFBIG   ABI_EFBIG
 
 #define FD_RES_SLOTS 144
 #define FD_RES_DONE 64

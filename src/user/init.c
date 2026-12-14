@@ -23,6 +23,7 @@ int main(void) {
         }
         int status = 0;
         waitpid(kid, &status, 0);
+        while (waitpid(-1, &status, WNOHANG) > 0) { }
         printf("init: login exited, restarting\n");
         usleep(200000);
     }

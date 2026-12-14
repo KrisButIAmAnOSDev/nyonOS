@@ -45,7 +45,8 @@ typedef struct {
 
 bool fs_mount(block_device_t *dev);
 int fs_lock_set(uint32_t pid, uint64_t key, int type, uint64_t start, uint64_t end, bool block);
-int fs_lock_get(uint32_t pid, uint64_t key, int *type, uint64_t *start, uint64_t *end);
+int fs_lock_get(uint32_t pid, uint64_t key, int qtype, uint64_t start, uint64_t end,
+                int *type, uint64_t *lstart, uint64_t *lend, uint32_t *owner);
 void fs_lock_release(uint32_t pid, uint64_t key);
 bool fs_is_mounted(void);
 fs_volume_t *fs_get(void);

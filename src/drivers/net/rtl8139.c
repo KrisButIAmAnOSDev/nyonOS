@@ -6,6 +6,7 @@
 #include "kernel/lib/string.h"
 #include "arch/x86_64/idt/idt.h"
 #include "arch/x86_64/acpi/acpi.h"
+#include "kernel/sync/sync.h"
 
 #define RTL_VENDOR 0x10EC
 #define RTL_DEVICE 0x8139
@@ -26,15 +27,15 @@
 #define CMD_TE     0x04
 #define CMD_BUFE   0x01
 #define TSD_OWN    (1u << 13)
-#define IMR_TOK    0x01
-#define IMR_ROK    0x04
+#define IMR_ROK    0x01
+#define IMR_TOK    0x04
 #define IMR_RER    0x02
 #define IMR_TER    0x08
 #define IMR_RXOVF  0x10
 #define IMR_RXFIFO 0x20
 #define IMR_LINK   0x40
-#define ISR_TOK    0x01
-#define ISR_ROK    0x04
+#define ISR_ROK    0x01
+#define ISR_TOK    0x04
 #define RCR_WRAP   (1u << 7)
 
 #define RX_BUF_SIZE 8192
@@ -59,6 +60,7 @@ static uint64_t tx_phys[TX_SLOTS];
 static volatile uint8_t *tx_buf[TX_SLOTS];
 static uint8_t tx_slot;
 static bool ready;
+static spinlock_t rtl_lock = SPINLOCK_INIT;
 
 static void rtl_reset(void) {
     outb(io_base + RTL_CONFIG1, 0);
@@ -81,7 +83,7 @@ bool rtl8139_init(void) {
     for (int i = 0; i < 6; i++) mac[i] = inb(io_base + RTL_MAC0 + i);
 
     if (!pmm_alloc(&rx_phys, RX_BUF_PAGES)) return false;
-    if (rx_phys >= 0x100000000ULL) return false;
+    if (rx_phys >= 0x100000000ULL) { pmm_free(rx_phys, RX_BUF_PAGES); return false; }
     rx_buf = (volatile uint8_t *)(vmm_hhdm_offset + rx_phys);
     memset((void *)rx_buf, 0, RX_BUF_PAGES * PAGE_SIZE);
     rx_ptr = 0;
@@ -89,8 +91,17 @@ bool rtl8139_init(void) {
     outw(io_base + RTL_CAPR, 0xFFF0);
 
     for (int i = 0; i < TX_SLOTS; i++) {
-        if (!pmm_alloc(&tx_phys[i], 1)) return false;
-        if (tx_phys[i] >= 0x100000000ULL) return false;
+        if (!pmm_alloc(&tx_phys[i], 1)) {
+            for (int j = 0; j < i; j++) pmm_free(tx_phys[j], 1);
+            pmm_free(rx_phys, RX_BUF_PAGES);
+            return false;
+        }
+        if (tx_phys[i] >= 0x100000000ULL) {
+            pmm_free(tx_phys[i], 1);
+            for (int j = 0; j < i; j++) pmm_free(tx_phys[j], 1);
+            pmm_free(rx_phys, RX_BUF_PAGES);
+            return false;
+        }
         tx_buf[i] = (volatile uint8_t *)(vmm_hhdm_offset + tx_phys[i]);
         outl(io_base + RTL_TSD0 + i * 4, TSD_OWN);
     }
@@ -99,7 +110,7 @@ bool rtl8139_init(void) {
     outw(io_base + RTL_IMR, IMR_TOK | IMR_ROK | IMR_RER | IMR_TER |
                             IMR_RXOVF | IMR_RXFIFO | IMR_LINK);
     outb(io_base + RTL_CMD, CMD_RE | CMD_TE);
-    outl(io_base + RTL_RCR, 0xF | RCR_WRAP);
+    outl(io_base + RTL_RCR, 0x7 | RCR_WRAP);
     outw(io_base + RTL_ISR, 0xFFFF);
 
     ready = true;
@@ -110,6 +121,8 @@ bool rtl8139_init(void) {
 
 bool rtl8139_send(const void *data, uint32_t len) {
     if (!ready || !data || !len || len > TX_BUF_SIZE) return false;
+    uint64_t flags;
+    spin_lock_irqsave(&rtl_lock, &flags);
     for (uint32_t i = 0; i < TX_SLOTS; i++) {
         uint32_t slot = (tx_slot + i) % TX_SLOTS;
         uint32_t st = RTL_TSD0 + slot * 4;
@@ -117,51 +130,67 @@ bool rtl8139_send(const void *data, uint32_t len) {
         memcpy((void *)tx_buf[slot], data, len);
         outl(io_base + RTL_TSAD0 + slot * 4, (uint32_t)tx_phys[slot]);
         outl(io_base + st, len);
-        tx_slot = slot + 1;
+        tx_slot = (uint8_t)(slot + 1);
+        spin_unlock_irqrestore(&rtl_lock, flags);
         return true;
     }
+    spin_unlock_irqrestore(&rtl_lock, flags);
     return false;
+}
+
+extern void net_rx(const void *data, uint32_t len);
+
+static bool rtl8139_rx_one(void) {
+    uint8_t frame[1522];
+    uint32_t len = 0;
+    uint64_t flags;
+    spin_lock_irqsave(&rtl_lock, &flags);
+    if (!ready || (inb(io_base + RTL_CMD) & CMD_BUFE)) {
+        spin_unlock_irqrestore(&rtl_lock, flags);
+        return false;
+    }
+    uint16_t p = rx_ptr;
+    uint16_t st = *(volatile uint16_t *)(rx_buf + p);
+    uint16_t rawlen = *(volatile uint16_t *)(rx_buf + p + 2);
+    if (!(st & 1) || rawlen < 18 || rawlen > 1522) {
+        p = (uint16_t)((p + 4) & (RX_BUF_SIZE - 1));
+        outw(io_base + RTL_CAPR, (uint16_t)(p - 16));
+        rx_ptr = p;
+        spin_unlock_irqrestore(&rtl_lock, flags);
+        return true;
+    }
+    len = rawlen - 4;
+    memcpy(frame, (const void *)(rx_buf + p + 4), len);
+    p = (uint16_t)((p + 4 + ((rawlen + 3) & ~3u)) & (RX_BUF_SIZE - 1));
+    outw(io_base + RTL_CAPR, (uint16_t)(p - 16));
+    rx_ptr = p;
+    spin_unlock_irqrestore(&rtl_lock, flags);
+    net_rx(frame, len);
+    return true;
 }
 
 void rtl8139_irq(struct isr_frame *frame) {
     (void)frame;
     if (!ready) return;
-    for (int guard = 0; guard < 32; guard++) {
-        uint16_t status = inw(io_base + RTL_ISR);
-        if (!status) break;
+    for (int guard = 0; guard < 64; guard++) {
+        uint16_t status;
+        uint64_t flags;
+        spin_lock_irqsave(&rtl_lock, &flags);
+        status = inw(io_base + RTL_ISR);
         outw(io_base + RTL_ISR, status);
+        spin_unlock_irqrestore(&rtl_lock, flags);
+        if (!status) break;
         if (status & ISR_ROK) {
-            extern void net_rx(const void *data, uint32_t len);
-            uint16_t p = rx_ptr;
-            while (!(inb(io_base + RTL_CMD) & CMD_BUFE)) {
-                uint16_t st = *(volatile uint16_t *)(rx_buf + p);
-                if (!(st & 1)) break;
-                uint16_t len = *(volatile uint16_t *)(rx_buf + p + 2);
-                if (len < 18 || len > 1522) break;
-                net_rx((const void *)(rx_buf + p + 4), len - 4);
-                p = (uint16_t)((p + 4 + ((len + 3) & ~3u)) & (RX_BUF_SIZE - 1));
-                outw(io_base + RTL_CAPR, (uint16_t)(p - 16));
-            }
-            rx_ptr = p;
+            for (int n = 0; n < 64; n++)
+                if (!rtl8139_rx_one()) break;
         }
     }
 }
 
 void rtl8139_poll(void) {
     if (!ready) return;
-    if (inb(io_base + RTL_CMD) & CMD_BUFE) return;
-    extern void net_rx(const void *data, uint32_t len);
-    uint16_t p = rx_ptr;
-    while (!(inb(io_base + RTL_CMD) & CMD_BUFE)) {
-        uint16_t st = *(volatile uint16_t *)(rx_buf + p);
-        if (!(st & 1)) break;
-        uint16_t len = *(volatile uint16_t *)(rx_buf + p + 2);
-        if (len < 18 || len > 1522) break;
-        net_rx((const void *)(rx_buf + p + 4), len - 4);
-        p = (uint16_t)((p + 4 + ((len + 3) & ~3u)) & (RX_BUF_SIZE - 1));
-        outw(io_base + RTL_CAPR, (uint16_t)(p - 16));
-    }
-    rx_ptr = p;
+    for (int n = 0; n < 64; n++)
+        if (!rtl8139_rx_one()) break;
 }
 
 const uint8_t *rtl8139_mac(void) { return mac; }

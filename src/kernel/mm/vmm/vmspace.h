@@ -6,7 +6,10 @@
 #include <stddef.h>
 #include "kernel/mm/vmm/vmm.h"
 
-#define VM_MAX_REGIONS 64
+#define VM_MAX_REGIONS 256
+#define VM_MAX_ARGV 256
+#define VM_MAX_ENVP 256
+#define VM_MAX_AUXV 16
 #define VM_PROT_READ   1
 #define VM_PROT_WRITE  2
 #define VM_PROT_EXEC   4
@@ -51,6 +54,7 @@ void vmspace_free(struct vmspace *vs);
 int vm_region_add(struct vmspace *vs, vaddr_t start, vaddr_t end, uint8_t prot, uint8_t backing);
 struct vm_region *vm_region_find(struct vmspace *vs, vaddr_t addr);
 bool vm_region_remove(struct vmspace *vs, vaddr_t start, vaddr_t end);
+int vm_region_remove_range(struct vmspace *vs, vaddr_t start, vaddr_t end);
 bool vm_find_free(struct vmspace *vs, vaddr_t lo, vaddr_t hi, size_t bytes, vaddr_t *out);
 
 bool vm_map_anon(struct vmspace *vs, vaddr_t vaddr, size_t pages, uint8_t prot);

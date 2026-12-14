@@ -27,11 +27,19 @@ void vmspace_free(struct vmspace *vs) {
 
 bool vm_protect(struct vmspace *vs, vaddr_t addr, size_t pages, uint8_t prot) {
     if (!vs) return false;
-    struct vm_region *r = vm_region_find(vs, addr);
-    bool demand = r && r->demand && r->start == addr && r->end == addr + pages * PAGE_SIZE;
-    if (demand) r->prot = prot;
+    vaddr_t end = addr + pages * PAGE_SIZE;
+    bool any = false;
+    preempt_disable();
+    for (size_t i = 0; i < vs->region_count; i++) {
+        struct vm_region *r = &vs->regions[i];
+        if (end <= r->start || addr >= r->end) continue;
+        if (prot & ~r->maxprot) { preempt_enable(); return false; }
+        r->prot = prot;
+        any = true;
+    }
+    preempt_enable();
     bool ok = vmm_protect(vs->pml4, addr, pages, prot);
-    return ok || demand;
+    return ok || any;
 }
 
 uint64_t vm_flags_for(uint8_t prot) {
@@ -77,18 +85,26 @@ void vm_free_range(struct vmspace *vs, vaddr_t start, vaddr_t end) {
 
     size_t pages = (size_t)((b - a) / PAGE_SIZE);
 
-    for (size_t i = 0; i < pages; i++) {
-        uint64_t entry = vmm_query_in(vs->pml4, a + i * PAGE_SIZE);
-        if (!(entry & PAGE_PRESENT)) continue;
-        paddr_t phys = entry & VMM_PT_ADDR_MASK;
-        if (entry & PAGE_SHAREDREF) {
-            if (pmm_unshare_ref(phys)) pmm_free(phys, 1);
-        } else if (entry & PAGE_OWNED) {
-            pmm_free(phys, 1);
+    paddr_t frames[128];
+    uint64_t flags[128];
+    for (size_t off = 0; off < pages;) {
+        size_t chunk = pages - off < 128 ? pages - off : 128;
+        for (size_t i = 0; i < chunk; i++) {
+            uint64_t entry = vmm_query_in(vs->pml4, a + (off + i) * PAGE_SIZE);
+            frames[i] = (entry & PAGE_PRESENT) ? (entry & VMM_PT_ADDR_MASK) : 0;
+            flags[i] = entry & (PAGE_SHAREDREF | PAGE_OWNED);
         }
+        vmm_unmap_keep(vs->pml4, a + off * PAGE_SIZE, chunk);
+        for (size_t i = 0; i < chunk; i++) {
+            if (!frames[i]) continue;
+            if (flags[i] & PAGE_SHAREDREF) {
+                if (pmm_unshare_ref(frames[i])) pmm_free(frames[i], 1);
+            } else if (flags[i] & PAGE_OWNED) {
+                pmm_free(frames[i], 1);
+            }
+        }
+        off += chunk;
     }
-
-    vmm_unmap_keep(vs->pml4, a, pages);
 }
 
 void vm_destroy(struct vmspace *vs) {
@@ -128,9 +144,10 @@ int vm_region_add(struct vmspace *vs, vaddr_t start, vaddr_t end, uint8_t prot, 
     slot->start = start;
     slot->end = end;
     slot->prot = prot;
-    slot->maxprot = prot;
+    slot->maxprot = 0xFF;
     slot->backing = backing;
     slot->mapped = true;
+    slot->demand = false;
     preempt_enable();
     return 0;
 }
@@ -148,6 +165,32 @@ bool vm_region_remove(struct vmspace *vs, vaddr_t start, vaddr_t end) {
     }
     preempt_enable();
     return false;
+}
+
+int vm_region_remove_range(struct vmspace *vs, vaddr_t start, vaddr_t end) {
+    if (!vs || start >= end) return -1;
+    preempt_disable();
+    for (size_t i = 0; i < vs->region_count;) {
+        struct vm_region *r = &vs->regions[i];
+        if (end <= r->start || start >= r->end) { i++; continue; }
+        if (start <= r->start && end >= r->end) {
+            *r = vs->regions[--vs->region_count];
+            continue;
+        }
+        if (start > r->start && end < r->end) {
+            if (vs->region_count >= VM_MAX_REGIONS) { preempt_enable(); return -1; }
+            struct vm_region tail = *r;
+            tail.start = end;
+            r->end = start;
+            vs->regions[vs->region_count++] = tail;
+            i++;
+            continue;
+        }
+        if (start > r->start) { r->end = start; i++; }
+        else { r->start = end; i++; }
+    }
+    preempt_enable();
+    return 0;
 }
 
 bool vm_find_free(struct vmspace *vs, vaddr_t lo, vaddr_t hi, size_t bytes, vaddr_t *out) {
@@ -243,6 +286,7 @@ bool vm_fault_demand(struct vmspace *vs, vaddr_t addr) {
     vaddr_t page = addr & ~(vaddr_t)(PAGE_SIZE - 1);
     struct vm_region *reg = vm_region_find(vs, page);
     if (!reg || !reg->demand) return false;
+    if (!reg->prot) return false;
 
     uint64_t existing = vmm_query_in(vs->pml4, page);
     if (existing & PAGE_PRESENT) return false;
@@ -263,19 +307,27 @@ bool vm_fault_demand(struct vmspace *vs, vaddr_t addr) {
 int vm_dontneed(struct vmspace *vs, vaddr_t addr, size_t pages) {
     if (!vs || !vs->pml4) return -1;
     size_t freed = 0;
-    for (size_t i = 0; i < pages; i++) {
-        vaddr_t va = addr + i * PAGE_SIZE;
-        uint64_t e = vmm_query_in(vs->pml4, va);
-        if (!(e & PAGE_PRESENT)) continue;
-        paddr_t phys = e & VMM_PT_ADDR_MASK;
-        if (e & PAGE_SHAREDREF) {
-            if (pmm_unshare_ref(phys)) pmm_free(phys, 1);
-        } else if (e & PAGE_OWNED) {
-            pmm_free(phys, 1);
+    paddr_t frames[128];
+    uint64_t flags[128];
+    for (size_t off = 0; off < pages;) {
+        size_t chunk = pages - off < 128 ? pages - off : 128;
+        for (size_t i = 0; i < chunk; i++) {
+            uint64_t e = vmm_query_in(vs->pml4, addr + (off + i) * PAGE_SIZE);
+            frames[i] = (e & PAGE_PRESENT) ? (e & VMM_PT_ADDR_MASK) : 0;
+            flags[i] = e & (PAGE_SHAREDREF | PAGE_OWNED);
         }
-        freed++;
+        vmm_unmap_keep(vs->pml4, addr + off * PAGE_SIZE, chunk);
+        for (size_t i = 0; i < chunk; i++) {
+            if (!frames[i]) continue;
+            if (flags[i] & PAGE_SHAREDREF) {
+                if (pmm_unshare_ref(frames[i])) pmm_free(frames[i], 1);
+            } else if (flags[i] & PAGE_OWNED) {
+                pmm_free(frames[i], 1);
+            }
+            freed++;
+        }
+        off += chunk;
     }
-    vmm_unmap_keep(vs->pml4, addr, pages);
     struct vm_region *r = vm_region_find(vs, addr);
     if (r) r->demand = true;
     return (int)freed;
@@ -341,41 +393,48 @@ bool vm_stack_push_strings(struct vmspace *vs, const char **strs, size_t count,
                            const char **envp, size_t envc, const struct vm_auxv *aux, size_t auxc,
                            uint64_t *argc_out, uint64_t *stack_out, uint64_t *argv_out, uint64_t *auxv_out) {
     if (!vs || !vs->pml4 || !vs->has_stack) return false;
-    if (count > 128 || envc > 128 || auxc > 128) return false;
+    if (count > VM_MAX_ARGV || envc > VM_MAX_ENVP || auxc > VM_MAX_AUXV) return false;
 
     uint64_t top_va = vs->stack_top;
     uint64_t floor_va = vs->stack_base;
     if (top_va - floor_va < 1024) return false;
 
-    uint64_t argv_ptr[128];
-    uint64_t envp_ptr[128];
+    size_t words = 1 + count + 1 + envc + 1 + auxc * 2 + 2;
+    if (words & 1) words++;
+    uint64_t *argv_ptr = kmalloc(sizeof(uint64_t) * (count ? count : 1));
+    uint64_t *envp_ptr = kmalloc(sizeof(uint64_t) * (envc ? envc : 1));
+    uint64_t *stack = kmalloc(sizeof(uint64_t) * words);
+    if (!argv_ptr || !envp_ptr || !stack) {
+        if (argv_ptr) kfree(argv_ptr);
+        if (envp_ptr) kfree(envp_ptr);
+        if (stack) kfree(stack);
+        return false;
+    }
+    memset(stack, 0, sizeof(uint64_t) * words);
 
     for (size_t i = 0; i < count; i++) {
         size_t sl = strlen(strs[i]);
-        if (top_va - floor_va < sl + 16) return false;
+        if (top_va - floor_va < sl + 16) goto fail;
         uint64_t dst = top_va - sl - 1;
-        if (!stack_copy_in(vs, dst, strs[i], sl + 1)) return false;
+        if (!stack_copy_in(vs, dst, strs[i], sl + 1)) goto fail;
         argv_ptr[i] = dst;
         top_va = dst & ~0x7ULL;
     }
 
     for (size_t i = 0; i < envc; i++) {
         size_t sl = strlen(envp[i]);
-        if (top_va - floor_va < sl + 16) return false;
+        if (top_va - floor_va < sl + 16) goto fail;
         uint64_t dst = top_va - sl - 1;
-        if (!stack_copy_in(vs, dst, envp[i], sl + 1)) return false;
+        if (!stack_copy_in(vs, dst, envp[i], sl + 1)) goto fail;
         envp_ptr[i] = dst;
         top_va = dst & ~0x7ULL;
     }
 
     top_va &= ~0xFULL;
 
-    size_t words = 1 + count + 1 + envc + 1 + auxc * 2 + 2;
-    if (words & 1) words++;
-    if (top_va - floor_va < words * 8 + 16) return false;
+    if (top_va - floor_va < words * 8 + 16) goto fail;
 
     uint64_t sp_va = top_va - words * 8;
-    uint64_t stack[1 + 128 + 1 + 128 + 1 + 128 * 2 + 2];
     size_t w = 0;
     stack[w++] = count;
     memcpy(&stack[w], argv_ptr, count * sizeof(uint64_t));
@@ -390,11 +449,21 @@ bool vm_stack_push_strings(struct vmspace *vs, const char **strs, size_t count,
     }
     stack[w++] = 0;
     stack[w++] = 0;
-    if (!stack_copy_in(vs, sp_va, stack, words * 8)) return false;
+    bool ok = stack_copy_in(vs, sp_va, stack, words * 8);
+    if (ok) {
+        if (argc_out) *argc_out = count;
+        if (stack_out) *stack_out = sp_va;
+        if (argv_out) *argv_out = sp_va + 8;
+        if (auxv_out) *auxv_out = sp_va + (uint64_t)(1 + count + 1 + envc + 1) * 8;
+    }
+    kfree(argv_ptr);
+    kfree(envp_ptr);
+    kfree(stack);
+    return ok;
 
-    if (argc_out) *argc_out = count;
-    if (stack_out) *stack_out = sp_va;
-    if (argv_out) *argv_out = sp_va + 8;
-    if (auxv_out) *auxv_out = sp_va + (uint64_t)(1 + count + 1 + envc + 1) * 8;
-    return true;
+fail:
+    kfree(argv_ptr);
+    kfree(envp_ptr);
+    kfree(stack);
+    return false;
 }

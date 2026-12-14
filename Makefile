@@ -97,6 +97,11 @@ obj/%.c.o: %.c
 
 obj/src/kernel/debug/ubsan.c.o: CFLAGS := $(filter-out -fsanitize=undefined,$(CFLAGS))
 
+obj/src/lwip/%.c.o: CFLAGS := $(filter-out -fsanitize=undefined,$(CFLAGS))
+obj/src/lwip/%.c.o: CFLAGS += -Isrc/lwip/include -Isrc/kernel/net/lwip
+obj/src/kernel/net/net.c.o: CFLAGS += -Isrc/lwip/include -Isrc/kernel/net/lwip
+obj/src/kernel/net/socket.c.o: CFLAGS += -Isrc/lwip/include -Isrc/kernel/net/lwip
+
 obj/%.s.o: %.s $(ASM_ABI) $(PERCPU_OFF)
 	mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) -x assembler-with-cpp -Iobj -c $< -o $@

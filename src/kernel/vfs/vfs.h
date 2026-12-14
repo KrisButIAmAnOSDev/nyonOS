@@ -151,5 +151,9 @@ const struct fs_ops *devfs_ops(void);
 #define DEVFS_DEV_RANDOM 8
 #define DEVFS_DEV_URANDOM 9
 #define DEVFS_DEV_PCM0   10
+#define DEVFS_DEV_INPUT_DIR 11
+#define DEVFS_DEV_PTMX      12
+#define DEVFS_DEV_PTS_DIR   13
+#define DEVFS_DEV_PTS_SLAVE 14
 
 #endif

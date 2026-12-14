@@ -18,6 +18,7 @@ static volatile uint32_t *back_fb;
 static paddr_t back_phys;
 static size_t back_pages;
 static bool back_enabled;
+static bool back_wanted;
 static bool dirty_rows[128];
 static uint32_t gfx_owner;
 static bool gfx_mode;
@@ -43,9 +44,6 @@ static char ansi_params[16];
 static size_t ansi_n;
 static uint32_t term_cols;
 static uint32_t term_rows;
-static uint8_t cell_ch[256 * 128];
-static uint32_t cell_fg[256 * 128];
-static uint32_t cell_bg[256 * 128];
 static uint32_t cur_col, cur_row;
 static uint32_t home_col;
 static uint32_t scroll_top;
@@ -59,6 +57,7 @@ void kprintf_attach(volatile uint32_t *framebuffer, uint32_t width, uint32_t hei
     front_fb = framebuffer;
     back_fb = NULL;
     back_enabled = false;
+    back_wanted = false;
     back_phys = 0;
     back_pages = 0;
     gfx_owner = 0;
@@ -83,29 +82,142 @@ void kprintf_attach(volatile uint32_t *framebuffer, uint32_t width, uint32_t hei
     kprintf_home(0, 0);
 }
 
+static void fb_copy(volatile uint32_t *dst, const volatile uint32_t *src, size_t bytes);
+
+#define DISPI_INDEX_PORT 0x01CE
+#define DISPI_DATA_PORT 0x01CF
+#define DISPI_ID 0
+#define DISPI_XRES 1
+#define DISPI_YRES 2
+#define DISPI_BPP 3
+#define DISPI_VIRT_WIDTH 6
+#define DISPI_VIRT_HEIGHT 7
+#define DISPI_X_OFFSET 8
+#define DISPI_Y_OFFSET 9
+
+static volatile uint32_t *vram_frames[2];
+static uint32_t shown_frame;
+static bool flip_enabled;
+
+static inline void dispi_outw(uint16_t port, uint16_t val) {
+    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline uint16_t dispi_inw(uint16_t port) {
+    uint16_t val;
+    __asm__ volatile("inw %1, %0" : "=a"(val) : "Nd"(port));
+    return val;
+}
+
+static uint16_t dispi_read(uint16_t idx) {
+    dispi_outw(DISPI_INDEX_PORT, idx);
+    return dispi_inw(DISPI_DATA_PORT);
+}
+
+static void dispi_write(uint16_t idx, uint16_t val) {
+    dispi_outw(DISPI_INDEX_PORT, idx);
+    dispi_outw(DISPI_DATA_PORT, val);
+}
+
+static bool dispi_try_flip(size_t bytes) {
+    uint16_t id = dispi_read(DISPI_ID);
+    if (id < 0xB0C0 || id > 0xB0C5) return false;
+    if (dispi_read(DISPI_XRES) != fb_w || dispi_read(DISPI_YRES) != fb_h ||
+        dispi_read(DISPI_BPP) != 32)
+        return false;
+    if (dispi_read(DISPI_VIRT_WIDTH) != fb_stride) {
+        dispi_write(DISPI_VIRT_WIDTH, (uint16_t)fb_stride);
+        if (dispi_read(DISPI_VIRT_WIDTH) != fb_stride) return false;
+    }
+    if (dispi_read(DISPI_VIRT_HEIGHT) < fb_h * 2) {
+        dispi_write(DISPI_VIRT_HEIGHT, (uint16_t)(fb_h * 2));
+        if (dispi_read(DISPI_VIRT_HEIGHT) < fb_h * 2) return false;
+    }
+    vram_frames[0] = front_fb;
+    vram_frames[1] = front_fb + (size_t)fb_stride * fb_h;
+    {
+        paddr_t fb_phys = (paddr_t)((uint64_t)front_fb - vmm_hhdm_offset);
+        paddr_t f1_phys = fb_phys + bytes;
+        paddr_t f1_base = f1_phys & ~(paddr_t)(PAGE_SIZE - 1);
+        vaddr_t f1_va = vmm_hhdm_offset + f1_base;
+        size_t f1_pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE + 2;
+        if (!(vmm_query(f1_va) & PAGE_PRESENT)) {
+            if (!vmm_map(f1_va, f1_base, f1_pages, VMM_DEFAULT_FLAGS)) return false;
+        }
+    }
+    fb_copy(vram_frames[1], vram_frames[0], bytes);
+    shown_frame = 0;
+    flip_enabled = true;
+    back_enabled = true;
+    back_fb = vram_frames[1];
+    fb = back_fb;
+    kprintf(PRINT_SERIAL, "KPRINTF: flip buffer id=%x virt=%ux%u\n", id,
+            dispi_read(DISPI_VIRT_WIDTH), dispi_read(DISPI_VIRT_HEIGHT));
+    return true;
+}
+
 void kprintf_enable_backbuffer(void) {
     if (back_enabled || !front_fb || !fb_stride || !fb_h) return;
     size_t bytes = (size_t)fb_stride * fb_h * 4;
-    back_pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (!pmm_alloc(&back_phys, back_pages)) return;
-    back_fb = (volatile uint32_t *)(vmm_hhdm_offset + back_phys);
-    memcpy((void *)back_fb, (const void *)front_fb, bytes);
-    fb = back_fb;
-    back_enabled = true;
-    kprintf(PRINT_SERIAL, "KPRINTF: back buffer at %x (%zu pages)\n", (uint32_t)back_phys, back_pages);
+    if (!dispi_try_flip(bytes)) {
+        back_wanted = true;
+        return;
+    }
     for (uint32_t r = 0; r < term_rows; r++) dirty_rows[r] = true;
     kprintf_flush();
 }
 
-void kprintf_flush(void) {
+static void fb_copy(volatile uint32_t *dst, const volatile uint32_t *src, size_t bytes) {
+    volatile uint64_t *d = (volatile uint64_t *)dst;
+    const volatile uint64_t *s = (const volatile uint64_t *)src;
+    size_t words = bytes / sizeof(uint64_t);
+    for (size_t i = 0; i < words; i++) d[i] = s[i];
+    size_t off = words * sizeof(uint64_t);
+    if (bytes - off >= sizeof(uint32_t)) {
+        ((volatile uint32_t *)dst)[off / sizeof(uint32_t)] =
+            ((const volatile uint32_t *)src)[off / sizeof(uint32_t)];
+        off += sizeof(uint32_t);
+    }
+    volatile uint8_t *db = (volatile uint8_t *)(dst);
+    const volatile uint8_t *sb = (const volatile uint8_t *)(src);
+    for (size_t i = off; i < bytes; i++) db[i] = sb[i];
+}
+
+void kprintf_flush_locked(void) {
     if (!back_enabled || gfx_mode) return;
-    uint32_t row_pixels = GLYPH_H * fb_stride;
+    uint32_t first = UINT32_MAX;
+    uint32_t last = 0;
     for (uint32_t r = 0; r < term_rows; r++) {
         if (!dirty_rows[r]) continue;
-        uint32_t off = r * row_pixels;
-        memcpy((void *)&front_fb[off], (const void *)&back_fb[off], row_pixels * 4);
-        dirty_rows[r] = false;
+        if (r < first) first = r;
+        last = r;
     }
+    if (first == UINT32_MAX) return;
+    uint32_t row_pixels = GLYPH_H * fb_stride;
+    uint32_t off = first * row_pixels;
+    uint32_t bytes = (last - first + 1) * row_pixels * 4;
+    if (flip_enabled) {
+        uint32_t show = shown_frame ^ 1;
+        dispi_write(DISPI_X_OFFSET, 0);
+        dispi_write(DISPI_Y_OFFSET, (uint16_t)(show * fb_h));
+        shown_frame = show;
+        volatile uint32_t *shownp = vram_frames[show];
+        volatile uint32_t *hiddenp = vram_frames[show ^ 1];
+        fb_copy(&hiddenp[off], &shownp[off], bytes);
+        fb = hiddenp;
+        back_fb = hiddenp;
+        front_fb = shownp;
+    } else {
+        fb_copy(&front_fb[off], &back_fb[off], bytes);
+    }
+    for (uint32_t r = first; r <= last; r++) dirty_rows[r] = false;
+}
+
+void kprintf_flush(void) {
+    if (!back_enabled || gfx_mode) return;
+    if (!kprintf_output_trylock()) return;
+    kprintf_flush_locked();
+    kprintf_output_unlock();
 }
 
 bool gfx_claim(uint32_t pid) {
@@ -113,6 +225,15 @@ bool gfx_claim(uint32_t pid) {
     if (gfx_owner && gfx_owner != pid) return false;
     if (!gfx_owner) {
         kprintf_flush();
+        if (flip_enabled && shown_frame == 1) {
+            fb_copy(vram_frames[0], vram_frames[1], (size_t)fb_stride * fb_h * 4);
+            dispi_write(DISPI_X_OFFSET, 0);
+            dispi_write(DISPI_Y_OFFSET, 0);
+            shown_frame = 0;
+            fb = vram_frames[1];
+            back_fb = fb;
+            front_fb = vram_frames[0];
+        }
         gfx_owner = pid;
         gfx_mode = true;
         kprintf(PRINT_SERIAL, "gfx ON pid=%u\n", pid);
@@ -126,18 +247,21 @@ void gfx_release(uint32_t pid) {
     gfx_owner = 0;
     gfx_mode = false;
     if (back_enabled && front_fb && back_fb)
-        memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
+        fb_copy(front_fb, back_fb, (size_t)fb_stride * fb_h * 4);
 }
 
 bool gfx_active(void) { return gfx_mode; }
 uint32_t gfx_owner_pid(void) { return gfx_owner; }
 void gfx_get_mode(uint32_t *mode) { if (mode) *mode = gfx_mode ? 1 : 0; }
 
+int screen_release_id(uint32_t pid, uint32_t id);
+
 int screen_create(uint32_t pid, uint32_t w, uint32_t h, struct fb_screen_create *out) {
     struct task *t = task_find_pid(pid);
     if (!t || !t->vs || !w || !h || !out) return -1;
     for (int i = 1; i < MAX_SCREENS; i++) {
-        if (screens[i].used && screens[i].owner == pid) return -1;
+        if (screens[i].used && screens[i].owner == pid)
+            screen_release_id(pid, (uint32_t)i);
     }
     int slot = -1;
     for (int i = 1; i < MAX_SCREENS; i++) if (!screens[i].used) { slot = i; break; }
@@ -177,6 +301,29 @@ int screen_create(uint32_t pid, uint32_t w, uint32_t h, struct fb_screen_create 
     return 0;
 }
 
+int screen_release_id(uint32_t pid, uint32_t id) {
+    if (id == 0 || id >= MAX_SCREENS) return -1;
+    struct screen_slot *s = &screens[id];
+    if (!s->used || s->owner != pid) return -1;
+    bool was_active = (active_screen == id);
+    struct task *t = task_find_pid(pid);
+    if (t && t->vs && s->vaddr) {
+        vm_free_range(t->vs, s->vaddr, s->vaddr + s->pages * PAGE_SIZE);
+        vm_region_remove(t->vs, s->vaddr, s->vaddr + s->pages * PAGE_SIZE);
+    }
+    if (s->phys) pmm_free(s->phys, s->pages);
+    memset(s, 0, sizeof *s);
+    if (was_active) {
+        active_screen = 0;
+        gfx_mode = false;
+        gfx_owner = 0;
+        if (back_enabled && front_fb && back_fb)
+            fb_copy(front_fb, back_fb, (size_t)fb_stride * fb_h * 4);
+        kprintf(PRINT_SERIAL, "screen: console (released)\n");
+    }
+    return 0;
+}
+
 int screen_present(uint32_t pid, uint32_t id, struct fb_rect *rect) {
     if (id == 0 || id >= MAX_SCREENS) return -1;
     struct screen_slot *s = &screens[id];
@@ -194,30 +341,15 @@ int screen_present(uint32_t pid, uint32_t id, struct fb_rect *rect) {
         uint32_t n = w;
         if (dx >= fb_w) break;
         if (n > fb_w - dx) n = fb_w - dx;
-        memcpy((void *)&front_fb[dy * fb_stride + dx], (const void *)&src[row * s->w + x], n * 4);
+        fb_copy(&front_fb[dy * fb_stride + dx], &src[row * s->w + x], n * 4);
     }
     return 0;
 }
 
 void screen_release(uint32_t pid) {
     for (int i = 1; i < MAX_SCREENS; i++) {
-        if (!screens[i].used || screens[i].owner != pid) continue;
-        bool was_active = (active_screen == (uint32_t)i);
-        struct task *t = task_find_pid(pid);
-        if (t && t->vs && screens[i].vaddr) {
-            vm_free_range(t->vs, screens[i].vaddr, screens[i].vaddr + screens[i].pages * PAGE_SIZE);
-            vm_region_remove(t->vs, screens[i].vaddr, screens[i].vaddr + screens[i].pages * PAGE_SIZE);
-        }
-        if (screens[i].phys) pmm_free(screens[i].phys, screens[i].pages);
-        memset(&screens[i], 0, sizeof screens[i]);
-        if (was_active) {
-            active_screen = 0;
-            gfx_mode = false;
-            gfx_owner = 0;
-            if (back_enabled && front_fb && back_fb)
-                memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
-            kprintf(PRINT_SERIAL, "screen: console (released)\n");
-        }
+        if (screens[i].used && screens[i].owner == pid)
+            screen_release_id(pid, (uint32_t)i);
     }
     if (gfx_owner == pid && active_screen == 0) {
         gfx_owner = 0;
@@ -231,7 +363,7 @@ void screen_release(uint32_t pid) {
             }
         }
         if (!gfx_owner && back_enabled && front_fb && back_fb)
-            memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
+            fb_copy(front_fb, back_fb, (size_t)fb_stride * fb_h * 4);
     }
 }
 
@@ -246,7 +378,7 @@ int screen_switch_global(uint32_t id) {
         gfx_mode = false;
         gfx_owner = 0;
         if (back_enabled && front_fb && back_fb)
-            memcpy((void *)front_fb, (const void *)back_fb, (size_t)fb_stride * fb_h * 4);
+            fb_copy(front_fb, back_fb, (size_t)fb_stride * fb_h * 4);
         kprintf(PRINT_SERIAL, "screen: console\n");
     } else {
         screens[id].front = true;
@@ -333,14 +465,30 @@ static size_t ansi_ints(int *v, size_t max) {
     return n;
 }
 
+static void backbuffer_ensure(void) {
+    if (back_enabled || !back_wanted) return;
+    back_wanted = false;
+    size_t bytes = (size_t)fb_stride * fb_h * 4;
+    back_pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+    if (!pmm_alloc(&back_phys, back_pages)) return;
+    back_fb = (volatile uint32_t *)(vmm_hhdm_offset + back_phys);
+    fb_copy(back_fb, front_fb, bytes);
+    fb = back_fb;
+    back_enabled = true;
+    {
+        char msg[64];
+        int n = snprintf(msg, sizeof msg, "KPRINTF: back buffer at %x (%zu pages)\n",
+                         (uint32_t)back_phys, back_pages);
+        for (int i = 0; i < n; i++) serial_putchar(msg[i]);
+    }
+    for (uint32_t r = 0; r < term_rows; r++) dirty_rows[r] = true;
+}
+
 static void draw_cell(uint32_t col, uint32_t row, uint8_t c,
                       uint32_t fg, uint32_t bg) {
     if (col >= term_cols || row >= term_rows) return;
-    uint32_t idx = row * 256 + col;
-    cell_ch[idx] = c;
-    cell_fg[idx] = fg;
-    cell_bg[idx] = bg;
-    draw_char(fb, c, col * GLYPH_W, row * GLYPH_H, fg, bg, fb_stride, fb_h);
+    backbuffer_ensure();
+    draw_char(fb, c, col * GLYPH_W, row * GLYPH_H, fg, bg, fb_w, fb_stride, fb_h);
     if (row < 128) dirty_rows[row] = true;
 }
 
@@ -351,9 +499,6 @@ static void vt_scroll_region(void) {
     if (top >= bot) return;
     uint32_t count = bot - top;
     if (count) {
-        memmove(&cell_ch[top * 256], &cell_ch[(top + 1) * 256], count * 256);
-        memmove(&cell_fg[top * 256], &cell_fg[(top + 1) * 256], count * 256 * sizeof(uint32_t));
-        memmove(&cell_bg[top * 256], &cell_bg[(top + 1) * 256], count * 256 * sizeof(uint32_t));
         memmove((void *)&fb[(top * GLYPH_H) * fb_stride],
                 (const void *)&fb[((top + 1) * GLYPH_H) * fb_stride],
                 count * GLYPH_H * fb_stride * sizeof(fb[0]));
@@ -620,20 +765,35 @@ static size_t render_unsigned(char *out, size_t cap, uint64_t v, unsigned base, 
     return n;
 }
 
-static size_t render_signed(char *out, size_t cap, int64_t v, int min_digits, char pad) {
+static size_t render_signed(char *out, size_t cap, int64_t v, int prec,
+                            int width, int zero_pad, int left_align) {
+    int dmin = prec > 0 ? prec : 0;
+    if (prec < 0 && zero_pad && !left_align) {
+        int need = width - (v < 0 ? 1 : 0);
+        if (need > dmin) dmin = need;
+    }
     size_t n = 0;
     if (v < 0) {
         if (n < cap) out[n] = '-';
         n++;
         n += render_unsigned(out + n, cap > n ? cap - n : 0,
-                             (uint64_t)(-(v + 1)) + 1, 10, false, min_digits, pad);
+                             (uint64_t)(-(v + 1)) + 1, 10, false, dmin, '0');
         return n;
     }
-    return render_unsigned(out, cap, (uint64_t)v, 10, false, min_digits, pad);
+    return render_unsigned(out, cap, (uint64_t)v, 10, false, dmin, '0');
+}
+
+static int digits_min_for(int prec, int width, int zero_pad, int left_align) {
+    if (prec > 0) return prec;
+    if (zero_pad && !left_align && width > 0) return width;
+    return 0;
 }
 
 static void emit_aligned(struct fmt_sink *s, const char *text, size_t len,
                           int width, int left_align) {
+    if (!left_align) {
+        for (size_t i = len; i < (size_t)width; i++) sink_putc(s, ' ');
+    }
     for (size_t i = 0; i < len; i++) sink_putc(s, text[i]);
     if (left_align) {
         for (size_t i = len; i < (size_t)width; i++) sink_putc(s, ' ');
@@ -684,41 +844,49 @@ static void kvformat(struct fmt_sink *s, const char *fmt, va_list args) {
         int longness = 0;
         while (*fmt == 'l') { longness++; fmt++; }
         if (*fmt == 'z') { longness = 1; fmt++; }
-        if (*fmt == 'h') { fmt++; }
+        int shortness = 0;
+        while (*fmt == 'h') { shortness++; fmt++; }
         if (*fmt == 'j') { longness = 2; fmt++; }
 
-        int min_digits = prec > 0 ? prec : 0;
-        if (!left_align && width > min_digits) min_digits = width;
-        char pad = zero_pad ? '0' : ' ';
+        int min_digits = digits_min_for(prec, width, zero_pad, left_align);
 
         switch (*fmt) {
             case 'd':
             case 'i': {
-                int64_t v = (longness >= 2) ? va_arg(args, long long)
-                          : (longness == 1) ? (long)va_arg(args, long)
-                          : (int)va_arg(args, int);
+                int64_t v;
+                if (shortness >= 2) v = (signed char)va_arg(args, int);
+                else if (shortness == 1) v = (short)va_arg(args, int);
+                else if (longness >= 2) v = va_arg(args, long long);
+                else if (longness == 1) v = (long)va_arg(args, long);
+                else v = va_arg(args, int);
                 char tmp[32];
-                size_t n = render_signed(tmp, sizeof tmp, v, min_digits, pad);
+                size_t n = render_signed(tmp, sizeof tmp, v, prec, width, zero_pad, left_align);
                 emit_aligned(s, tmp, n, width, left_align);
                 break;
             }
             case 'u': {
-                uint64_t v = (longness >= 2) ? va_arg(args, unsigned long long)
-                           : (longness == 1) ? (unsigned long)va_arg(args, unsigned long)
-                           : (unsigned)va_arg(args, unsigned int);
+                uint64_t v;
+                if (shortness >= 2) v = (unsigned char)va_arg(args, unsigned int);
+                else if (shortness == 1) v = (unsigned short)va_arg(args, unsigned int);
+                else if (longness >= 2) v = va_arg(args, unsigned long long);
+                else if (longness == 1) v = (unsigned long)va_arg(args, unsigned long);
+                else v = va_arg(args, unsigned int);
                 char tmp[32];
-                size_t n = render_unsigned(tmp, sizeof tmp, v, 10, false, min_digits, pad);
+                size_t n = render_unsigned(tmp, sizeof tmp, v, 10, false, min_digits, '0');
                 emit_aligned(s, tmp, n, width, left_align);
                 break;
             }
             case 'x':
             case 'X': {
-                uint64_t v = (longness >= 2) ? va_arg(args, unsigned long long)
-                           : (longness == 1) ? (unsigned long)va_arg(args, unsigned long)
-                           : (unsigned)va_arg(args, unsigned int);
+                uint64_t v;
+                if (shortness >= 2) v = (unsigned char)va_arg(args, unsigned int);
+                else if (shortness == 1) v = (unsigned short)va_arg(args, unsigned int);
+                else if (longness >= 2) v = va_arg(args, unsigned long long);
+                else if (longness == 1) v = (unsigned long)va_arg(args, unsigned long);
+                else v = va_arg(args, unsigned int);
                 char tmp[32];
                 size_t n = render_unsigned(tmp, sizeof tmp, v, 16, *fmt == 'X',
-                                           min_digits, pad);
+                                           min_digits, '0');
                 emit_aligned(s, tmp, n, width, left_align);
                 break;
             }
@@ -727,7 +895,7 @@ static void kvformat(struct fmt_sink *s, const char *fmt, va_list args) {
                 sink_putc(s, 'x');
                 uint64_t v = (uint64_t)(uintptr_t)va_arg(args, void *);
                 char tmp[32];
-                size_t n = render_unsigned(tmp, sizeof tmp, v, 16, false, min_digits, pad);
+                size_t n = render_unsigned(tmp, sizeof tmp, v, 16, false, min_digits, '0');
                 emit_aligned(s, tmp, n, width, left_align);
                 break;
             }
@@ -827,5 +995,6 @@ void kprintf(uint32_t attr, const char *fmt, ...) {
     kvprintf(attr, fmt, args);
     va_end(args);
 
+    if (attr_flags(attr) != PRINT_SERIAL) kprintf_flush_locked();
     kprintf_output_unlock();
 }

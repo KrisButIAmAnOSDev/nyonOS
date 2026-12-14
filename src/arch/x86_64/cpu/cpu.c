@@ -140,7 +140,7 @@ static uint32_t calibrate_tsc_mhz(void) {
         uint64_t n1 = hpet_nanoseconds();
         uint64_t delta_ns = n1 - n0;
         if (delta_ns == 0) return 0;
-        return (uint32_t)((t1 - t0) * 1000000000ULL / delta_ns / 1000000ULL);
+        return (uint32_t)((t1 - t0) * 1000ULL / delta_ns);
     }
 
     return 0;
@@ -411,7 +411,8 @@ void cpu_bootstrap_ap(uint32_t processor_id, uint32_t lapic_id, uint64_t hhdm_of
     cpu_enable_sse_user();
     idt_reload();
     syscall_msr_init();
-    uint64_t lapic = hhdm_offset + LAPIC_DEFAULT_PHYS;
+    uint64_t lapic = cpu_percpu_at(0)->lapic_base;
+    if (!lapic) lapic = hhdm_offset + LAPIC_DEFAULT_PHYS;
     percpu_table[processor_id].lapic_base = lapic;
     lapic_spurious_enable(lapic, 0xFF);
     lapic_mask_all_lvt(lapic);

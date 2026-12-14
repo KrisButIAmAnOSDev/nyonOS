@@ -16,11 +16,15 @@ static int64_t random_read_at(struct kobject *o, void *ubuf, uint32_t len, uint6
     if (len == 0) return 0;
     if (len > RANDOM_MAX_READ) len = RANDOM_MAX_READ;
 
-    uint8_t buf[RANDOM_MAX_READ];
-    crypto_random_bytes(buf, len);
-
-    if (!copyout(ubuf, buf, len)) return FD_EFAULT;
-    return (int64_t)len;
+    uint8_t buf[256];
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t chunk = len - done < sizeof buf ? len - done : (uint32_t)sizeof buf;
+        crypto_random_bytes(buf, chunk);
+        if (!copyout((uint8_t *)ubuf + done, buf, chunk)) return (int64_t)done;
+        done += chunk;
+    }
+    return (int64_t)done;
 }
 
 static int64_t random_write_at(struct kobject *o, const void *ubuf, uint32_t len, uint64_t off) {

@@ -6,12 +6,32 @@
 #include "arch/x86_64/lapic/lapic.h"
 #include "drivers/serial/serial.h"
 #include "kernel/sync/sync.h"
+#include "kernel/mm/heap/heap.h"
 
 static spinlock_t vmm_lock = SPINLOCK_INIT;
 
+static spinlock_t shootdown_lock = SPINLOCK_INIT;
+static volatile uint64_t shootdown_gen;
+static volatile uint64_t shootdown_ack[MAX_CPUS];
+
+void vmm_shootdown_ack(void) {
+    uint64_t gen = __atomic_load_n(&shootdown_gen, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&shootdown_ack[cpu_id()], gen, __ATOMIC_RELEASE);
+}
+
 static void vmm_tlb_shootdown(void) {
-    if (cpu_online_count() > 1)
-        lapic_ipi_broadcast(cpu_self()->lapic_base, LAPIC_SHOOTDOWN_VECTOR);
+    if (cpu_online_count() <= 1) return;
+    spin_lock(&shootdown_lock);
+    uint64_t gen = __atomic_add_fetch(&shootdown_gen, 1, __ATOMIC_RELEASE);
+    lapic_ipi_broadcast(cpu_self()->lapic_base, LAPIC_SHOOTDOWN_VECTOR);
+    for (uint32_t i = 0; i < MAX_CPUS; i++) {
+        if (i == cpu_id()) continue;
+        struct percpu *c = cpu_percpu_at(i);
+        if (!c || !c->online) continue;
+        while (__atomic_load_n(&shootdown_ack[i], __ATOMIC_ACQUIRE) < gen)
+            __builtin_ia32_pause();
+    }
+    spin_unlock(&shootdown_lock);
 }
 
 struct page_table *kernel_pml4 = NULL;
@@ -236,6 +256,7 @@ static bool vmm_unmap_in(struct page_table *root, vaddr_t vaddr, size_t pages) {
     reclaim_range(root, vaddr, pages, levels);
 
     lock_release(LOCK_VMM, &vmm_lock);
+    vmm_tlb_shootdown();
     return true;
 }
 
@@ -281,7 +302,7 @@ static bool clone_user_level(struct page_table *src, struct page_table *dst,
 static bool cow_on;
 static size_t cow_shared_total;
 
-size_t vmm_cow_shared(void) { return cow_shared_total; }
+size_t vmm_cow_shared(void) { return __atomic_load_n(&cow_shared_total, __ATOMIC_RELAXED); }
 
 bool vmm_cow_enabled(void) {
     return cow_on;
@@ -353,7 +374,8 @@ bool vmm_share_user_space(struct page_table *src, struct page_table *dst, size_t
     size_t n = 0;
     int levels = vmm_5level ? 5 : 4;
     bool ok = share_user_level(src, dst, 0, levels, &n);
-    cow_shared_total += n;
+    __atomic_add_fetch(&cow_shared_total, n, __ATOMIC_RELAXED);
+    if (ok) vmm_tlb_shootdown();
     if (shared) *shared = n;
     return ok;
 }
@@ -381,9 +403,17 @@ static void cow_privatise_level(struct page_table *root, struct page_table *tabl
 
 bool vmm_pin(struct page_table *root, vaddr_t vaddr) {
     if (!root) return false;
-    uint64_t *entry = walk_page_table(root, vaddr, vmm_5level ? 5 : 4, false, 0);
-    if (!entry || !(*entry & PAGE_PRESENT)) return false;
+    int levels = vmm_5level ? 5 : 4;
+    lock_acquire(LOCK_VMM, &vmm_lock);
+    uint64_t *entry = walk_page_table(root, vaddr, levels, false, 0);
+    if (!entry || !(*entry & PAGE_PRESENT)) {
+        lock_release(LOCK_VMM, &vmm_lock);
+        return false;
+    }
     *entry |= PAGE_PINNED;
+    invlpg(vaddr);
+    lock_release(LOCK_VMM, &vmm_lock);
+    vmm_tlb_shootdown();
     return true;
 }
 
@@ -518,16 +548,9 @@ bool vmm_unmap_keep(struct page_table *root, vaddr_t vaddr, size_t pages) {
     lock_acquire(LOCK_VMM, &vmm_lock);
 
     for (size_t i = 0; i < pages; i++) {
-        uint64_t *entry = walk_page_table(root, vaddr + i * PAGE_SIZE, levels, false, 0);
-        if (!entry || !(*entry & PAGE_PRESENT)) {
-            lock_release(LOCK_VMM, &vmm_lock);
-            return false;
-        }
-    }
-
-    for (size_t i = 0; i < pages; i++) {
         vaddr_t v = vaddr + i * PAGE_SIZE;
         uint64_t *entry = walk_page_table(root, v, levels, false, 0);
+        if (!entry) continue;
         *entry = 0;
         invlpg(v);
     }
@@ -565,15 +588,14 @@ bool vmm_protect(struct page_table *root, vaddr_t addr, size_t pages, uint8_t pr
     if ((prot & VM_PROT_WRITE) && (prot & VM_PROT_EXEC)) return false;
 
     int levels = vmm_5level ? 5 : 4;
+    bool any = false;
 
     lock_acquire(LOCK_VMM, &vmm_lock);
 
     for (size_t i = 0; i < pages; i++) {
         uint64_t *entry = walk_page_table(root, addr + i * PAGE_SIZE, levels, false, 0);
-        if (!entry || !(*entry & PAGE_PRESENT)) {
-            lock_release(LOCK_VMM, &vmm_lock);
-            return false;
-        }
+        if (!entry || !(*entry & PAGE_PRESENT)) continue;
+        any = true;
 
         if ((prot & VM_PROT_WRITE) && (*entry & PAGE_COW)) {
             if (!cow_resolve_locked(root, addr + i * PAGE_SIZE)) {
@@ -585,6 +607,8 @@ bool vmm_protect(struct page_table *root, vaddr_t addr, size_t pages, uint8_t pr
         uint64_t f = *entry;
         if (prot & VM_PROT_WRITE) f |= PAGE_WRITE;
         else f &= ~PAGE_WRITE;
+        if (prot & VM_PROT_READ) f |= PAGE_USER;
+        else f &= ~(PAGE_USER | PAGE_WRITE);
         if (cpu_has_nx()) {
             if (prot & VM_PROT_EXEC) f &= ~PAGE_NX;
             else f |= PAGE_NX;
@@ -598,7 +622,7 @@ bool vmm_protect(struct page_table *root, vaddr_t addr, size_t pages, uint8_t pr
         invlpg(addr + i * PAGE_SIZE);
 
     vmm_tlb_shootdown();
-    return true;
+    return any;
 }
 
 uint64_t vmm_query(vaddr_t vaddr) {
@@ -702,45 +726,30 @@ size_t vmm_count_user_frames(struct page_table *root) {
     return frames;
 }
 
-static void reclaim_owned_frames(struct page_table *table, int level, uint32_t *freed) {
+struct destroy_frames {
+    paddr_t *phys;
+    uint64_t *flags;
+    size_t n;
+    size_t cap;
+};
+
+static void collect_destroy_frames(struct page_table *table, int level, struct destroy_frames *d) {
     for (size_t i = 0; i < VMM_PT_ENTRIES; i++) {
         uint64_t entry = table->entries[i];
         if (!(entry & PAGE_PRESENT)) continue;
 
         if (level == 1) {
-            if (entry & PAGE_COW) {
-                table->entries[i] = 0;
-                continue;
-            }
-            if (entry & PAGE_OWNED) {
-                pmm_free(entry & VMM_PT_ADDR_MASK, 1);
-                (*freed)++;
-            }
+            if (d->n >= d->cap) continue;
+            d->phys[d->n] = entry & VMM_PT_ADDR_MASK;
+            d->flags[d->n] = entry & (PAGE_SHAREDREF | PAGE_OWNED | PAGE_COW);
+            d->n++;
             table->entries[i] = 0;
-            continue;
-        }
-
-        struct page_table *child = (struct page_table *)(vmm_hhdm_offset + (entry & VMM_PT_ADDR_MASK));
-        reclaim_owned_frames(child, level - 1, freed);
-    }
-}
-
-static void release_shared_frames(struct page_table *table, int level) {
-    for (size_t i = 0; i < VMM_PT_ENTRIES; i++) {
-        uint64_t entry = table->entries[i];
-        if (!(entry & PAGE_PRESENT)) continue;
-
-        if (level == 1) {
-            if (entry & PAGE_SHAREDREF) {
-                if (pmm_unshare_ref(entry & VMM_PT_ADDR_MASK))
-                    pmm_free(entry & VMM_PT_ADDR_MASK, 1);
-            }
             continue;
         }
 
         struct page_table *child =
             (struct page_table *)(vmm_hhdm_offset + (entry & VMM_PT_ADDR_MASK));
-        release_shared_frames(child, level - 1);
+        collect_destroy_frames(child, level - 1, d);
     }
 }
 
@@ -748,20 +757,27 @@ void vmm_destroy_address_space(struct page_table *pml4) {
     if (!pml4) return;
 
     int levels = vmm_5level ? 5 : 4;
+    size_t count = 0;
+    for (size_t i = 0; i < 256; i++) {
+        uint64_t entry = pml4->entries[i];
+        if (!(entry & PAGE_PRESENT)) continue;
+        struct page_table *table = (struct page_table *)(vmm_hhdm_offset + (entry & VMM_PT_ADDR_MASK));
+        count_user_frames(table, levels - 1, &count);
+    }
+
+    paddr_t *frames = count ? kmalloc(sizeof(paddr_t) * count) : NULL;
+    uint64_t *flags = count ? kmalloc(sizeof(uint64_t) * count) : NULL;
+    struct destroy_frames d = { .phys = frames, .flags = flags, .n = 0, .cap = count };
 
     lock_acquire(LOCK_VMM, &vmm_lock);
 
     size_t stranded = 0;
-    uint32_t freed = 0;
-
     for (size_t i = 0; i < 256; i++) {
         uint64_t entry = pml4->entries[i];
         if (!(entry & PAGE_PRESENT)) continue;
 
         struct page_table *table = (struct page_table *)(vmm_hhdm_offset + (entry & VMM_PT_ADDR_MASK));
-
-        release_shared_frames(table, levels - 1);
-        reclaim_owned_frames(table, levels - 1, &freed);
+        collect_destroy_frames(table, levels - 1, &d);
 
         if (!table_freeable(table, levels - 1)) {
             stranded++;
@@ -769,18 +785,31 @@ void vmm_destroy_address_space(struct page_table *pml4) {
         }
 
         table_free(table, levels - 1);
-
         pml4->entries[i] = 0;
         invlpg((vaddr_t)i << level_shift(levels));
     }
+
+    lock_release(LOCK_VMM, &vmm_lock);
+
+    vmm_tlb_shootdown();
+
+    uint32_t freed = 0;
+    for (size_t j = 0; j < d.n; j++) {
+        if (d.flags[j] & PAGE_SHAREDREF) {
+            if (pmm_unshare_ref(d.phys[j])) pmm_free(d.phys[j], 1);
+        } else if (d.flags[j] & PAGE_OWNED) {
+            pmm_free(d.phys[j], 1);
+            freed++;
+        }
+    }
+    if (frames) kfree(frames);
+    if (flags) kfree(flags);
 
     if (stranded) {
         kprintf(PRINT_SERIAL, "VMM: %u subtree(s) still referenced, address space not released\n", (unsigned)stranded);
     } else {
         pmm_free((paddr_t)((uint64_t)pml4 - vmm_hhdm_offset), 1);
     }
-
-    lock_release(LOCK_VMM, &vmm_lock);
 
     if (freed) kprintf(PRINT_SERIAL, "VMM: address space released, %u frame(s) reclaimed\n", (unsigned)freed);
 }

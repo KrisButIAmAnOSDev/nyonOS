@@ -508,16 +508,13 @@ void kmain(void) {
     {
         extern void sb16_startup(void);
         extern void sb16_irq(struct isr_frame *);
-        extern void ac97_irq(struct isr_frame *);
         irq_install(5, sb16_irq);
-        irq_install(11, ac97_irq);
         sb16_startup();
     }
 
     if (ioapic_available()) {
         ioapic_set_mask(1, false, &madt_overrides);
         ioapic_set_mask(5, false, &madt_overrides);
-        ioapic_set_mask(11, false, &madt_overrides);
         ioapic_balance_irqs();
         kprintf(PRINT_SERIAL, "IOAPIC: keyboard enabled\n");
     }
@@ -538,17 +535,20 @@ void kmain(void) {
     }
     {
         extern void ac97_startup(void);
+        extern void ac97_irq(struct isr_frame *);
         extern bool rtl8139_init(void);
         extern void rtl8139_irq(struct isr_frame *);
         extern uint8_t rtl8139_irq_line(void);
         extern void net_init(void);
         ac97_startup();
+        irq_install(11, ac97_irq);
+        if (ioapic_available()) ioapic_set_mask(11, false, &madt_overrides);
         if (rtl8139_init()) {
             uint8_t rirq = rtl8139_irq_line();
             irq_install(rirq, rtl8139_irq);
             ioapic_set_mask(rirq, false, &madt_overrides);
-            net_init();
         }
+        net_init();
     }
 
     lock_invariant_test();
@@ -667,6 +667,11 @@ void kmain(void) {
             timed_test("ttycc", tty_cc_test);
             timed_test("sys", sys_test);
             timed_test("sysdep", sysdep_test);
+            timed_test("tcp", tcp_test);
+            timed_test("ssh", ssh_test);
+            timed_test("pty", pty_test);
+            timed_test("gccn", gcc_test);
+            timed_test("nano", nano_test);
             timed_test("threads", thread_test);
             timed_test("mlibc", mlibc_hello_test);
         }

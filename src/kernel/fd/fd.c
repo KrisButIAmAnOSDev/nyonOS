@@ -1,4 +1,5 @@
 #include "kernel/fd/fd.h"
+#include "kernel/fd/pty.h"
 #include "kernel/lib/string.h"
 #include "kernel/kprintf/kprintf.h"
 #include "kernel/panic/panic.h"
@@ -17,6 +18,28 @@
 #include "kernel/mm/vmm/vmm.h"
 #include "kernel/mm/vmm/vmspace.h"
 #include "kernel/vfs/vfs.h"
+
+static int fd_may_create_in(struct task *t, const char *path) {
+    if (!t || t->euid == 0) return 0;
+    char parent[64];
+    size_t n = 0;
+    while (path[n]) n++;
+    while (n > 1 && path[n - 1] == '/') n--;
+    size_t slash = n;
+    while (slash > 0 && path[slash - 1] != '/') slash--;
+    if (slash <= 1) {
+        parent[0] = '/';
+        parent[1] = 0;
+    } else {
+        size_t plen = slash - 1;
+        if (plen >= sizeof parent) return FD_ENAMETOOLONG;
+        memcpy(parent, path, plen);
+        parent[plen] = 0;
+    }
+    fs_node_t dir;
+    if (!fs_lookup(parent, &dir)) return FD_ENOENT;
+    return vfs_permission(&dir, 3, t);
+}
 
 static struct console the_ttyin;
 static struct console the_ttyout;
@@ -325,7 +348,7 @@ int fd_truncate(struct task *t, int fd, uint64_t len) {
     int r;
     if (o->type == KOBJ_FILE) {
         struct file *f = (struct file *)o;
-        r = fs_node_resize(f->node, (uint32_t)len);
+        r = len > 0xFFFFFFFFULL ? ABI_EFBIG : fs_node_resize(f->node, (uint32_t)len);
     } else if (o->type == KOBJ_MEMFD) {
         r = memfd_truncate(o, len);
     } else {
@@ -716,11 +739,11 @@ static int64_t console_write_at(struct kobject *o, const void *ubuf, uint32_t le
         if (opost && onlcr && s[i] == '\n') kprintchar('\r', c->dest);
         kprintchar(s[i], c->dest);
     }
-    kprintf_output_unlock();
     {
-        extern void kprintf_flush(void);
-        kprintf_flush();
+        extern void kprintf_flush_locked(void);
+        kprintf_flush_locked();
     }
+    kprintf_output_unlock();
     return (int64_t)len;
 }
 
@@ -1040,6 +1063,12 @@ static int fb_ioctl(struct kobject *o, unsigned req, uint64_t arg, struct task *
         if (!copyin(&id, (void *)(uintptr_t)arg, sizeof id)) return FD_EFAULT;
         return screen_switch(t->pid, id);
     }
+    if (req == 0x4683) {
+        if (!t) return FD_EINVAL;
+        uint32_t id = 0;
+        if (!copyin(&id, (void *)(uintptr_t)arg, sizeof id)) return FD_EFAULT;
+        return screen_release_id(t->pid, id);
+    }
     if (req != 0x4600) return FD_EINVAL;
     struct sys_fb info;
     if (!video_query(&info)) return FD_ENODEV;
@@ -1108,8 +1137,7 @@ static int64_t fb_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t 
     uint64_t total = (uint64_t)info.pitch * info.height;
     if (off >= total) return 0;
     if ((uint64_t)len > total - off) len = (uint32_t)(total - off);
-    const uint8_t *src = (const uint8_t *)(vmm_hhdm_offset +
-                        (info.phys & ~(uint64_t)(PAGE_SIZE - 1)));
+    const uint8_t *src = (const uint8_t *)(vmm_hhdm_offset + info.phys);
     if (!copyout(ubuf, src + off, len)) return FD_EFAULT;
     return (int64_t)len;
 }
@@ -1126,8 +1154,7 @@ static int64_t fb_write_at(struct kobject *o, const void *ubuf, uint32_t len, ui
     uint64_t total = (uint64_t)info.pitch * info.height;
     if (off >= total) return FD_ENOSPC;
     if ((uint64_t)len > total - off) len = (uint32_t)(total - off);
-    uint8_t *dst = (uint8_t *)(vmm_hhdm_offset +
-                   (info.phys & ~(uint64_t)(PAGE_SIZE - 1)));
+    uint8_t *dst = (uint8_t *)(vmm_hhdm_offset + info.phys);
     if (!copyin(dst + off, ubuf, len)) return FD_EFAULT;
     return (int64_t)len;
 }
@@ -1165,11 +1192,22 @@ static int fb_mmap(struct kobject *o, uint64_t hint, uint64_t len, uint8_t prot,
     return 0;
 }
 
+static int fb_close(struct kobject *o) {
+    (void)o;
+    struct task *t = task_current();
+    if (t) {
+        extern void screen_release(uint32_t pid);
+        screen_release(t->pid);
+    }
+    return 0;
+}
+
 static const struct kobject_ops fb_ops = {
     .read_at = fb_read_at,
     .write_at = fb_write_at,
     .ioctl = fb_ioctl,
     .mmap = fb_mmap,
+    .close = fb_close,
 };
 
 static int64_t zero_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t off) {
@@ -1255,6 +1293,16 @@ int fd_open_dev(struct task *t, uint32_t dev_id, uint32_t oflags, fs_node_t *nod
             kobject_put((struct kobject *)obj);
             return fd;
         }
+        case DEVFS_DEV_PTMX: {
+            int pfd = -1;
+            int r = pty_open_master(t, &pfd);
+            return r ? r : pfd;
+        }
+        case DEVFS_DEV_PTS_SLAVE: {
+            int pfd = -1;
+            int r = pty_open_slave(t, node ? node->cluster : 0, &pfd);
+            return r ? r : pfd;
+        }
         case DEVFS_DEV_RANDOM:
         case DEVFS_DEV_URANDOM: {
             uint16_t fflags = 0;
@@ -1320,21 +1368,16 @@ int fd_open(struct task *t, const char *path, uint32_t oflags, uint32_t mode) {
     fs_node_t node;
     if (!fs_lookup(path, &node)) {
         if (!(oflags & FD_OPEN_CREATE)) return FD_ENOENT;
+        int pr = fd_may_create_in(t, path);
+        if (pr) return pr;
         int r = fs_create(path, &node, create_mode, create_uid, create_gid);
-        if (r) return r;
+        if (r == ABI_EEXIST) {
+            if (oflags & FD_OPEN_EXCL) return FD_EEXIST;
+            if (!fs_lookup(path, &node)) return FD_ENOENT;
+        } else if (r) return r;
     } else if (oflags & FD_OPEN_CREATE) {
-        int r = fs_create(path, &node, create_mode, create_uid, create_gid);
-        if (r != ABI_EEXIST) return r;
-        if (!fs_lookup(path, &node)) return FD_ENOENT;
+        if (oflags & FD_OPEN_EXCL) return FD_EEXIST;
     }
-
-    if (!node.is_dir && node.ops == devfs_ops()) {
-        int r = fd_open_dev(t, node.dev_id, oflags, &node);
-        if (r) return r;
-        return 0;
-    }
-    if (node.is_dir && !(oflags & FD_OPEN_DIR)) return FD_EISDIR;
-    if (node.is_dir && (oflags & FD_OPEN_MODE) != FD_OPEN_READ) return FD_EISDIR;
 
     uint32_t omode = oflags & FD_OPEN_MODE;
     int want = 0;
@@ -1344,6 +1387,18 @@ int fd_open(struct task *t, const char *path, uint32_t oflags, uint32_t mode) {
         int pr = vfs_permission(&node, want, t);
         if (pr) return pr;
     }
+    if ((oflags & FD_OPEN_TRUNC) && !node.is_dir) {
+        int pr = vfs_permission(&node, 2, t);
+        if (pr) return pr;
+    }
+
+    if (!node.is_dir && node.ops == devfs_ops()) {
+        int r = fd_open_dev(t, node.dev_id, oflags, &node);
+        if (r) return r;
+        return 0;
+    }
+    if (node.is_dir && !(oflags & FD_OPEN_DIR)) return FD_EISDIR;
+    if (node.is_dir && (oflags & FD_OPEN_MODE) != FD_OPEN_READ) return FD_EISDIR;
 
     uint32_t rights = 0;
     if (node.is_dir) {

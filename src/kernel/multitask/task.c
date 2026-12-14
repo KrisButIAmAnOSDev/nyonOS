@@ -43,8 +43,38 @@ _Static_assert(sizeof(struct isr_frame) == 176, "frame layout");
 
 static struct task tasks[TASK_MAX];
 static uint32_t next_pid = 1;
+static uint32_t init_pid;
 static spinlock_t sched_lock = SPINLOCK_INIT;
 static uint32_t idle_slot[MAX_CPUS];
+
+void task_set_init_pid(uint32_t pid) { init_pid = pid; }
+
+static void task_release_wait(struct task *t, size_t slot);
+
+static uint32_t reparent_target(const struct task *dead) {
+    if (!init_pid || init_pid == dead->pid) return 0;
+    for (size_t j = 1; j < TASK_MAX; j++)
+        if (tasks[j].in_use && tasks[j].pid == init_pid) return init_pid;
+    return 0;
+}
+
+static void reparent_children_locked(struct task *dead) {
+    uint32_t np = reparent_target(dead);
+    for (size_t i = 1; i < TASK_MAX; i++) {
+        if (tasks[i].parent_pid != dead->pid || tasks[i].is_thread) continue;
+        tasks[i].parent_pid = np;
+        if (np && tasks[i].zombie) {
+            for (size_t j = 1; j < TASK_MAX; j++) {
+                if (tasks[j].in_use && tasks[j].pid == np) {
+                    task_signal_post(&tasks[j], ABI_SIGCHLD);
+                    if (tasks[j].wait_chan == tasks[j].child_chan)
+                        task_release_wait(&tasks[j], j);
+                    break;
+                }
+            }
+        }
+    }
+}
 
 static void task_wake_broadcast(void);
 
@@ -181,7 +211,44 @@ void task_pgrp_join(struct task *t, uint32_t pgid, uint32_t sid) {
     g->count++;
 }
 
+static void task_sig_reset(struct task *t) {
+    for (size_t i = 1; i < 65; i++) {
+        t->sig_act_handler[i] = ABI_SIG_DFL;
+        t->sig_act_mask[i] = 0;
+        t->sig_act_flags[i] = 0;
+    }
+}
+
+static void task_sig_inherit(struct task *t, const struct task *parent) {
+    task_sig_reset(t);
+    for (size_t i = 1; i < 65; i++) {
+        t->sig_act_handler[i] = parent->sig_act_handler[i];
+        t->sig_act_mask[i] = parent->sig_act_mask[i];
+        t->sig_act_flags[i] = parent->sig_act_flags[i];
+    }
+    t->sig_blocked = parent->sig_blocked;
+}
+
+void task_release_vfork_stack(struct task *t) {
+    if (!t || !t->vs || t->vs->refcount <= 1 || !t->user_stack_phys ||
+        t->user_stack_top <= t->user_stack_base) return;
+    size_t pages = (size_t)(t->user_stack_top - t->user_stack_base) / PAGE_SIZE;
+    if (!pages) return;
+    vmm_unmap_from(t->vs->pml4, t->user_stack_base, pages);
+    vm_region_remove(t->vs, t->user_stack_base, t->user_stack_top);
+    pmm_free(t->user_stack_phys, pages);
+    t->user_stack_phys = 0;
+    t->user_stack_base = 0;
+    t->user_stack_top = 0;
+}
+
+static bool task_on_any_cpu(size_t idx);
+
 static void task_release(struct task *t) {
+    if (!t) return;
+    size_t idx = (size_t)(t - tasks);
+    if (idx < TASK_MAX && task_on_any_cpu(idx)) return;
+    t->running = false;
     fd_tty_task_gone(t->pid);
     fd_table_clear(t);
     pgroup_unlink(t);
@@ -195,17 +262,12 @@ static void task_release(struct task *t) {
     t->sig_in_handler = false;
     t->sig_frame_user = 0;
     t->sig_terminate = false;
+    t->term_signal = 0;
+    t->is_thread = false;
+    t->tgid = 0;
+    task_sig_reset(t);
 
-    if (t->vs && t->vs->refcount > 1 && t->user_stack_phys &&
-        t->user_stack_top > t->user_stack_base) {
-        size_t pages = (size_t)(t->user_stack_top - t->user_stack_base) / PAGE_SIZE;
-        vmm_unmap_from(t->vs->pml4, t->user_stack_base, pages);
-        vm_region_remove(t->vs, t->user_stack_base, t->user_stack_top);
-        pmm_free(t->user_stack_phys, pages);
-        t->user_stack_phys = 0;
-        t->user_stack_base = 0;
-        t->user_stack_top = 0;
-    }
+    task_release_vfork_stack(t);
 
     if (t->vs) {
         vm_destroy(t->vs);
@@ -244,15 +306,25 @@ static void task_release(struct task *t) {
     t->wake_gen = 0;
     t->exit_code = 0;
     t->fs_base = 0;
+    t->brk_base = 0;
+    t->brk_cur = 0;
+    t->stop_signal = 0;
+    t->stop_reported = false;
     t->cwd[0] = '/';
     t->cwd[1] = 0;
     t->copy_active = false;
-    for (size_t i = 0; i < TASK_FXSAVE_BYTES; i++) t->fxsave[i] = 0;
+    task_fpu_init_state(t);
+}
+
+static bool task_on_any_cpu(size_t idx) {
+    for (uint32_t c = 0; c < cpu_count(); c++)
+        if (cpu_current_slot_of(c) == idx) return true;
+    return false;
 }
 
 static void task_reap_zombies(void) {
     for (size_t i = 1; i < TASK_MAX; i++) {
-        if (!tasks[i].zombie || i == current_slot()) continue;
+        if (!tasks[i].zombie || task_on_any_cpu(i)) continue;
         if (tasks[i].parent_pid) continue;
         task_release(&tasks[i]);
     }
@@ -261,6 +333,12 @@ static void task_reap_zombies(void) {
 static void task_kstack_zero(paddr_t phys) {
     uint8_t *ks = (uint8_t *)(vmm_hhdm_offset + phys);
     memset(ks, 0, TASK_STACK_PAGES * PAGE_SIZE);
+}
+
+void task_fpu_init_state(struct task *t) {
+    memset(t->fxsave, 0, TASK_FXSAVE_BYTES);
+    *(uint16_t *)(t->fxsave + 0) = 0x037F;
+    *(uint32_t *)(t->fxsave + 24) = 0x1F80;
 }
 
 static inline void task_fpu_save(void) {
@@ -297,7 +375,7 @@ void task_init(void) {
         tasks[i].user_code_pages = 0;
         tasks[i].pml4 = NULL;
         tasks[i].exit_code = 0;
-        for (size_t j = 0; j < TASK_FXSAVE_BYTES; j++) tasks[i].fxsave[j] = 0;
+        task_fpu_init_state(&tasks[i]);
         tasks[i].blocked = false;
         tasks[i].wait_chan = NULL;
         tasks[i].wake_tick = 0;
@@ -390,6 +468,8 @@ struct task *task_spawn(const char *name, void (*entry)(void)) {
     t->sig_in_handler = false;
     t->sig_frame_user = 0;
     t->sig_terminate = false;
+    t->term_signal = 0;
+    task_sig_reset(t);
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
     task_init_creds(t);
@@ -509,6 +589,8 @@ static struct task *spawn_ring3(const char *name, paddr_t code_phys, size_t code
     t->sig_in_handler = false;
     t->sig_frame_user = 0;
     t->sig_terminate = false;
+    t->term_signal = 0;
+    task_sig_reset(t);
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
     task_init_creds(t);
@@ -548,6 +630,8 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
 
     struct task *t = &tasks[slot];
     t->parent_pid = parent->pid;
+    t->is_thread = true;
+    t->tgid = parent->is_thread ? parent->tgid : parent->pid;
     task_pgrp_join(t, parent->pgid, parent->sid);
     t->child_chan = &t->child_chan;
     t->stack_base = vmm_hhdm_offset + kphys;
@@ -593,6 +677,8 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
     t->sig_in_handler = false;
     t->sig_frame_user = 0;
     t->sig_terminate = false;
+    t->term_signal = 0;
+    task_sig_inherit(t, parent);
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
     t->uid = parent->uid;
@@ -618,9 +704,10 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
 struct task *task_spawn_fork(struct task *parent, const char *name,
                              struct isr_frame *src,
                              uint64_t fs_base, bool share_vm, bool clone_fds,
-                             uint32_t *tid_out) {
+                             uint32_t *tid_out, uint64_t stack_override) {
     uint64_t entry_rip = src ? (uint64_t)src->rip : 0;
     uint64_t user_rsp = src ? (uint64_t)src->rsp : 0;
+    if (stack_override) user_rsp = stack_override;
     if (!parent || !name) return NULL;
     if (!share_vm && !parent->vs) return NULL;
     struct vmspace *vs = parent->vs;
@@ -676,7 +763,7 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
 
     struct vmspace *child_vs = vs;
     if (!share_vm) {
-        child_vs = (struct vmspace *)kmalloc(sizeof(struct vmspace));
+        child_vs = vmspace_alloc();
         if (!child_vs) {
             vmm_destroy_address_space(pml4);
             pmm_free(kphys, TASK_STACK_PAGES);
@@ -703,8 +790,10 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     t->user_stack_phys = 0;
     t->user_stack_base = 0;
     t->user_stack_top = user_rsp;
+    t->is_thread = stack_override != 0;
+    t->tgid = stack_override ? (parent->is_thread ? parent->tgid : parent->pid) : 0;
 
-    if (share_vm) {
+    if (share_vm && !stack_override) {
         paddr_t cstack = 0;
         vaddr_t sbase = vs->has_stack ? vs->stack_base : parent->user_stack_base;
         size_t spages = vs->has_stack ? VM_STACK_PAGES : TASK_USER_STACK_PAGES;
@@ -712,7 +801,10 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
         vaddr_t cbase = 0;
         bool mapped = false;
 
-        if ((spte & PAGE_PRESENT) &&
+        bool rsp_in_stack = sbase && user_rsp >= sbase &&
+                            user_rsp - sbase < (uint64_t)spages * PAGE_SIZE;
+
+        if (rsp_in_stack && (spte & PAGE_PRESENT) &&
             pmm_alloc(&cstack, spages) &&
             vm_find_free(vs, TASK_VFORK_STACK_LO, TASK_VFORK_STACK_HI,
                          spages * PAGE_SIZE, &cbase)) {
@@ -785,6 +877,8 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     t->sig_in_handler = false;
     t->sig_frame_user = 0;
     t->sig_terminate = false;
+    t->term_signal = 0;
+    task_sig_inherit(t, parent);
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
     t->uid = parent->uid;
@@ -821,6 +915,11 @@ static void task_sleep_registered(void) {
     struct task *self = &tasks[current_slot()];
 
     for (;;) {
+        {
+            extern void net_process(void);
+            net_process();
+        }
+        if (!__atomic_load_n(&self->blocked, __ATOMIC_ACQUIRE)) break;
         __asm__ volatile("sti; hlt" ::: "memory");
         __asm__ volatile("cli" ::: "memory");
         if (!__atomic_load_n(&self->blocked, __ATOMIC_ACQUIRE)) break;
@@ -834,19 +933,40 @@ int task_wait_child(struct task *parent, int32_t want, int32_t *status_out, int3
     bool wnohang = (options & ABI_WNOHANG) != 0;
     struct task *self = &tasks[current_slot()];
 
+    uint64_t wait_ignored = (1ULL << (ABI_SIGCHLD - 1)) | (1ULL << (ABI_SIGCONT - 1)) |
+                            (1ULL << (ABI_SIGURG - 1)) | (1ULL << (ABI_SIGWINCH - 1));
     for (;;) {
+        if (self->sig_terminate ||
+            (self->sig_pending & ~self->sig_blocked & ~wait_ignored)) {
+            lock_acquire(LOCK_SCHED, &sched_lock);
+            self->wait_chan = NULL;
+            self->blocked = false;
+            lock_release(LOCK_SCHED, &sched_lock);
+            return SYS_EINTR;
+        }
         lock_acquire(LOCK_SCHED, &sched_lock);
         task_reap_zombies();
 
         size_t slot = 0;
         int32_t code = 0;
         bool has_child = false;
+        size_t stopped_slot = 0;
+        int32_t stopped_status = 0;
         for (size_t i = 1; i < TASK_MAX; i++) {
+            if (tasks[i].is_thread && want <= 0) continue;
             if (tasks[i].parent_pid != parent->pid) continue;
             if (want > 0 && (int32_t)tasks[i].pid != want) continue;
             if (!tasks[i].in_use && !tasks[i].zombie) continue;
             has_child = true;
-            if (!tasks[i].zombie) continue;
+            if (!tasks[i].zombie) {
+                if ((options & ABI_WUNTRACED) && tasks[i].stopped &&
+                    !tasks[i].stop_reported && !stopped_slot) {
+                    tasks[i].stop_reported = true;
+                    stopped_slot = i;
+                    stopped_status = 0x7f | ((int32_t)tasks[i].stop_signal << 8);
+                }
+                continue;
+            }
             slot = i;
             code = (int32_t)tasks[i].exit_code;
             break;
@@ -855,23 +975,31 @@ int task_wait_child(struct task *parent, int32_t want, int32_t *status_out, int3
         if (slot) {
             int32_t pid = (int32_t)tasks[slot].pid;
             int32_t st;
-            if (code < 128) {
+            if (tasks[slot].term_signal)
+                st = tasks[slot].term_signal & 0x7F;
+            else
                 st = (code & 0xFF) << 8;
-            } else {
-                st = (code - 128) & 0x7F;
-            }
             lock_release(LOCK_SCHED, &sched_lock);
 
-            if (status_out && !copyout((void *)status_out, &st, sizeof(st))) {
-                lock_acquire(LOCK_SCHED, &sched_lock);
-                task_release(&tasks[slot]);
-                lock_release(LOCK_SCHED, &sched_lock);
-                return SYS_EFAULT;
-            }
+            bool copy_failed = false;
+            if (status_out && !copyout((void *)status_out, &st, sizeof(st))) copy_failed = true;
 
             lock_acquire(LOCK_SCHED, &sched_lock);
+            if (!tasks[slot].zombie || (int32_t)tasks[slot].pid != pid) {
+                lock_release(LOCK_SCHED, &sched_lock);
+                return SYS_ECHILD;
+            }
             task_release(&tasks[slot]);
             lock_release(LOCK_SCHED, &sched_lock);
+            return copy_failed ? SYS_EFAULT : pid;
+        }
+
+        if (stopped_slot) {
+            int32_t pid = (int32_t)tasks[stopped_slot].pid;
+            int32_t st = stopped_status;
+            lock_release(LOCK_SCHED, &sched_lock);
+            if (status_out && !copyout((void *)status_out, &st, sizeof(st)))
+                return SYS_EFAULT;
             return pid;
         }
 
@@ -956,6 +1084,8 @@ struct task *task_spawn_vmspace(const char *name, struct vmspace *vs, vaddr_t en
     t->sig_in_handler = false;
     t->sig_frame_user = 0;
     t->sig_terminate = false;
+    t->term_signal = 0;
+    task_sig_reset(t);
     t->cpu = TASK_CPU_ANY;
     t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
     task_init_creds(t);
@@ -1015,13 +1145,12 @@ static void task_zombify_locked(struct task *t) {
     if (!t || !t->in_use || t->zombie) return;
     fd_tty_task_gone(t->pid);
     fd_table_clear(t);
+    reparent_children_locked(t);
     for (size_t i = 1; i < TASK_MAX; i++) {
-        if (tasks[i].parent_pid == t->pid) tasks[i].parent_pid = 0;
-    }
-    for (size_t i = 1; i < TASK_MAX; i++) {
-        if (tasks[i].in_use && tasks[i].pid == t->parent_pid &&
-            tasks[i].wait_chan == tasks[i].child_chan) {
-            task_release_wait(&tasks[i], i);
+        if (tasks[i].in_use && tasks[i].pid == t->parent_pid) {
+            task_signal_post(&tasks[i], ABI_SIGCHLD);
+            if (tasks[i].wait_chan == tasks[i].child_chan)
+                task_release_wait(&tasks[i], i);
         }
         if (tasks[i].in_use && tasks[i].vfork_child == t->pid &&
             tasks[i].wait_chan == tasks[i].vfork_chan) {
@@ -1163,6 +1292,7 @@ void smp_resched_handler(struct isr_frame *frame) {
 void smp_shootdown_handler(struct isr_frame *frame) {
     (void)frame;
     cpu_flush_pcid();
+    vmm_shootdown_ack();
     if (cpu_self()->lapic_base) lapic_eoi(cpu_self()->lapic_base);
 }
 
@@ -1174,7 +1304,7 @@ void task_yield(struct isr_frame *frame) {
     task_switch_to(frame, true);
 }
 
-static uint64_t exit_park_stack_top;
+static uint64_t exit_park_stack_top[MAX_CPUS];
 
 void task_exit_code(uint64_t code) {
     struct task *self = &tasks[current_slot()];
@@ -1192,10 +1322,12 @@ void task_exit_code(uint64_t code) {
 
     if (self->parent_pid) {
         for (size_t i = 1; i < TASK_MAX; i++) {
-            if (tasks[i].in_use && tasks[i].pid == self->parent_pid &&
-                tasks[i].wait_chan == tasks[i].child_chan) {
-                __atomic_store_n(&tasks[i].vfork_child, 0, __ATOMIC_RELAXED);
-                __atomic_store_n(&tasks[i].blocked, false, __ATOMIC_RELEASE);
+            if (tasks[i].in_use && tasks[i].pid == self->parent_pid) {
+                task_signal_post(&tasks[i], ABI_SIGCHLD);
+                if (tasks[i].wait_chan == tasks[i].child_chan) {
+                    __atomic_store_n(&tasks[i].vfork_child, 0, __ATOMIC_RELAXED);
+                    __atomic_store_n(&tasks[i].blocked, false, __ATOMIC_RELEASE);
+                }
             }
         }
     }
@@ -1208,16 +1340,14 @@ void task_exit_code(uint64_t code) {
         }
     }
 
-    for (size_t i = 1; i < TASK_MAX; i++) {
-        if (tasks[i].parent_pid == self->pid)
-            tasks[i].parent_pid = 0;
-    }
+    reparent_children_locked(self);
 
     task_fpu_save();
 
     pgroup_unlink(self);
     self->in_use = false;
     self->blocked = false;
+    self->running = false;
     self->zombie = true;
     self->frame = NULL;
 
@@ -1234,20 +1364,24 @@ void task_exit_code(uint64_t code) {
     task_kstack_update();
     task_aspace_update();
 
+    {
+        uint32_t c = cpu_id();
+        if (!exit_park_stack_top[c]) {
+            paddr_t pp;
+            if (pmm_alloc(&pp, TASK_STACK_PAGES))
+                exit_park_stack_top[c] = vmm_hhdm_offset + pp + TASK_STACK_PAGES * PAGE_SIZE;
+        }
+        if (exit_park_stack_top[c]) {
+            tss_set_rsp0(c, exit_park_stack_top[c]);
+            uint64_t park_rsp = exit_park_stack_top[c] - TASK_FRAME_GUARD;
+            __asm__ volatile("mov %0, %%rsp" :: "r"(park_rsp) : "memory");
+        }
+    }
+
     lock_release(LOCK_SCHED, &sched_lock);
 
-    if (!next || !tasks[current_slot()].frame) {
+    if (!tasks[current_slot()].frame) {
         kprintf(PRINT_SERIAL, "task: no task left to run\n");
-        if (!exit_park_stack_top) {
-            paddr_t pp;
-            if (pmm_alloc(&pp, 2))
-                exit_park_stack_top = vmm_hhdm_offset + pp + 2 * PAGE_SIZE;
-        }
-        if (exit_park_stack_top) {
-            tss_set_rsp0((uint32_t)cpu_id(), exit_park_stack_top);
-            __asm__ volatile("mov %0, %%rsp; sti"
-                             :: "r"(exit_park_stack_top - TASK_FRAME_GUARD) : "memory");
-        }
         for (;;) __asm__ volatile("sti; hlt" ::: "memory");
     }
 
@@ -1337,6 +1471,12 @@ bool task_wait(void *chan, uint64_t deadline) {
     }
 
     for (;;) {
+        {
+            extern void net_process(void);
+            net_process();
+        }
+        if (!__atomic_load_n(&self->blocked, __ATOMIC_ACQUIRE)) break;
+        if (deadline && pit_get_ticks() >= deadline) break;
         __asm__ volatile("sti; hlt" ::: "memory");
         __asm__ volatile("cli" ::: "memory");
         if (!__atomic_load_n(&self->blocked, __ATOMIC_ACQUIRE)) break;
@@ -1351,12 +1491,19 @@ bool task_wait(void *chan, uint64_t deadline) {
     return timed_out;
 }
 
-void task_wake_chan(void *chan) {
-    if (!chan) return;
+void task_wake_chan_n(void *chan, unsigned count) {
+    if (!chan || !count) return;
     __atomic_add_fetch(&chan_epoch_v, 1, __ATOMIC_ACQ_REL);
-    for (size_t i = 0; i < TASK_MAX; i++) {
-        if (tasks[i].in_use && tasks[i].wait_chan == chan) task_release_wait(&tasks[i], i);
+    for (size_t i = 0; i < TASK_MAX && count; i++) {
+        if (tasks[i].in_use && tasks[i].wait_chan == chan) {
+            task_release_wait(&tasks[i], i);
+            count--;
+        }
     }
+}
+
+void task_wake_chan(void *chan) {
+    task_wake_chan_n(chan, ~0u);
 }
 
 uint64_t task_chan_epoch(void) {
@@ -1492,7 +1639,18 @@ bool task_current_blocked(void) {
 
 bool task_sig_pending(void) {
     struct task *t = task_current();
-    return t && t->sig_pending;
+    if (!t) return false;
+    uint64_t pending = t->sig_pending & ~t->sig_blocked;
+    if (!pending) return false;
+    static const int ignored_by_default[] = { ABI_SIGCHLD, ABI_SIGCONT, ABI_SIGURG, ABI_SIGWINCH };
+    for (size_t i = 0; i < sizeof ignored_by_default / sizeof ignored_by_default[0]; i++) {
+        int s = ignored_by_default[i];
+        uint64_t bit = 1ULL << (s - 1);
+        if (!(pending & bit)) continue;
+        uint64_t h = t->sig_act_handler[s];
+        if (h == ABI_SIG_DFL || h == ABI_SIG_IGN) pending &= ~bit;
+    }
+    return pending != 0;
 }
 
 uint64_t task_wake_seq(void) {
@@ -1550,9 +1708,14 @@ void task_signal_post(struct task *t, int sig) {
     if (sig == ABI_SIGCONT || sig == ABI_SIGKILL) {
         __atomic_and_fetch(&t->sig_pending, ~((1ULL << (ABI_SIGSTOP - 1)) | (1ULL << (ABI_SIGTSTP - 1))), __ATOMIC_ACQ_REL);
         t->stopped = false;
+        t->stop_reported = false;
     } else if (sig == ABI_SIGSTOP || sig == ABI_SIGTSTP) {
         if (t->sig_act_handler[sig] == ABI_SIG_IGN) return;
-        if (t->sig_act_handler[sig] == ABI_SIG_DFL) t->stopped = true;
+        if (t->sig_act_handler[sig] == ABI_SIG_DFL) {
+            t->stopped = true;
+            t->stop_signal = (uint8_t)sig;
+            t->stop_reported = false;
+        }
     }
     __atomic_or_fetch(&t->sig_pending, bit, __ATOMIC_RELAXED);
     task_signalfd_notify(t);

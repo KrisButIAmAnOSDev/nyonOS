@@ -30,30 +30,36 @@ bool vmm_va_alloc(struct vmm_va *va, size_t pages, vaddr_t *out) {
 
 void vmm_va_free(struct vmm_va *va, vaddr_t addr, size_t pages) {
     if (!va || pages == 0) return;
-    if (va->free_count >= VMM_VA_MAX_NODES) return;
 
     size_t i = 0;
     while (i < va->free_count && va->free[i].start < addr) i++;
 
+    bool merge_next = i < va->free_count &&
+        addr + pages * PAGE_SIZE == va->free[i].start;
+    bool merge_prev = i > 0 &&
+        va->free[i - 1].start + va->free[i - 1].pages * PAGE_SIZE == addr;
+
+    if (merge_next && merge_prev) {
+        va->free[i - 1].pages += pages + va->free[i].pages;
+        for (size_t j = i + 1; j < va->free_count; j++)
+            va->free[j - 1] = va->free[j];
+        va->free_count--;
+        return;
+    }
+    if (merge_next) {
+        va->free[i].start = addr;
+        va->free[i].pages += pages;
+        return;
+    }
+    if (merge_prev) {
+        va->free[i - 1].pages += pages;
+        return;
+    }
+
+    if (va->free_count >= VMM_VA_MAX_NODES) return;
     for (size_t j = va->free_count; j > i; j--)
         va->free[j] = va->free[j - 1];
     va->free[i].start = addr;
     va->free[i].pages = pages;
     va->free_count++;
-
-    if (i + 1 < va->free_count &&
-        va->free[i].start + va->free[i].pages * PAGE_SIZE == va->free[i + 1].start) {
-        va->free[i].pages += va->free[i + 1].pages;
-        for (size_t j = i + 2; j < va->free_count; j++)
-            va->free[j - 1] = va->free[j];
-        va->free_count--;
-    }
-
-    if (i > 0 &&
-        va->free[i - 1].start + va->free[i - 1].pages * PAGE_SIZE == va->free[i].start) {
-        va->free[i - 1].pages += va->free[i].pages;
-        for (size_t j = i + 1; j < va->free_count; j++)
-            va->free[j - 1] = va->free[j];
-        va->free_count--;
-    }
 }

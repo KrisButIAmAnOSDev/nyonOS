@@ -63,19 +63,20 @@ static int find_account(const char *name, struct account *out) {
     if (!found) return 0;
 
     f = fopen("/etc/accounts", "r");
-    if (f) {
-        while (read_line(f, line, sizeof line)) {
-            char *colon = strchr(line, ':');
-            if (!colon) continue;
-            *colon = 0;
-            if (!strcmp(line, name)) {
-                snprintf(out->pass, sizeof out->pass, "%s", colon + 1);
-                break;
-            }
+    if (!f) return 0;
+    int have_pass = 0;
+    while (read_line(f, line, sizeof line)) {
+        char *colon = strchr(line, ':');
+        if (!colon) continue;
+        *colon = 0;
+        if (!strcmp(line, name)) {
+            snprintf(out->pass, sizeof out->pass, "%s", colon + 1);
+            have_pass = out->pass[0] != '\0';
+            break;
         }
-        fclose(f);
     }
-    return 1;
+    fclose(f);
+    return have_pass;
 }
 
 int main(void) {
@@ -93,15 +94,52 @@ int main(void) {
         }
 
         char *pass = getpass("Password: ");
-        if (!pass || strcmp(pass, ac.pass)) {
+        if (!pass || !ac.pass[0] || strcmp(pass, ac.pass)) {
             printf("Login incorrect\n");
             continue;
+        }
+
+        {
+            int ufd = shm_open(UTMP_PATH, O_CREAT | O_RDWR, 0600);
+            if (ufd >= 0 && ftruncate(ufd, UTMP_SIZE) == 0) {
+                struct flock fl;
+                memset(&fl, 0, sizeof fl);
+                fl.l_type = F_WRLCK;
+                fl.l_whence = SEEK_SET;
+                int locked = fcntl(ufd, F_SETLKW, &fl) == 0;
+                struct utmp_entry *u = mmap(0, UTMP_SIZE, PROT_READ | PROT_WRITE,
+                                            MAP_SHARED, ufd, 0);
+                if (u != MAP_FAILED) {
+                    struct utmp_entry *me = 0;
+                    for (int i = 0; i < UTMP_SLOTS; i++)
+                        if (u[i].pid == 0) { me = &u[i]; break; }
+                    if (!me)
+                        for (int i = 0; i < UTMP_SLOTS; i++)
+                            if (u[i].pid && kill(u[i].pid, 0) < 0 && errno == ESRCH) { me = &u[i]; break; }
+                    if (me) {
+                        me->uid = ac.uid;
+                        me->start = (int64_t)time(0);
+                        snprintf(me->name, UTMP_NAME, "%s", ac.name);
+                        snprintf(me->tty, UTMP_TTY, "%s", "tty0");
+                        __atomic_store_n(&me->pid, (int)getpid(), __ATOMIC_RELEASE);
+                    }
+                    munmap(u, UTMP_SIZE);
+                }
+                if (locked) {
+                    fl.l_type = F_UNLCK;
+                    fcntl(ufd, F_SETLK, &fl);
+                }
+                close(ufd);
+            }
         }
 
         if (sys_unshare_ns() != 0) printf("login: warning: unshare_ns failed\n");
         if (setgid(ac.gid) != 0) { printf("login: setgid failed\n"); return 1; }
         if (setuid(ac.uid) != 0) { printf("login: setuid failed\n"); return 1; }
-        chdir(ac.home);
+        if (chdir(ac.home) != 0) {
+            printf("login: chdir %s failed errno=%d\n", ac.home, errno);
+            if (chdir("/") != 0) return 1;
+        }
         setenv("HOME", ac.home, 1);
         setenv("USER", ac.name, 1);
         setenv("LOGNAME", ac.name, 1);
@@ -121,31 +159,6 @@ int main(void) {
         snprintf(e_ps1, sizeof e_ps1, "PS1=\\[\\e[1;36m\\]nyon\\[\\e[0m\\] \\e[35m\\w\\e[0m # ");
         envp[0] = e_home; envp[1] = e_user; envp[2] = e_log;
         envp[3] = e_shell; envp[4] = e_path; envp[5] = e_term; envp[6] = e_ps1; envp[7] = 0;
-
-        {
-            int ufd = shm_open(UTMP_PATH, O_CREAT | O_RDWR, 0600);
-            if (ufd >= 0 && ftruncate(ufd, UTMP_SIZE) == 0) {
-                struct utmp_entry *u = mmap(0, UTMP_SIZE, PROT_READ | PROT_WRITE,
-                                            MAP_SHARED, ufd, 0);
-                if (u != MAP_FAILED) {
-                    struct utmp_entry *me = 0;
-                    for (int i = 0; i < UTMP_SLOTS; i++)
-                        if (u[i].pid == 0) { me = &u[i]; break; }
-                    if (!me)
-                        for (int i = 0; i < UTMP_SLOTS; i++)
-                            if (kill(u[i].pid, 0) < 0) { me = &u[i]; break; }
-                    if (me) {
-                        me->pid = getpid();
-                        me->uid = ac.uid;
-                        me->start = (int64_t)time(0);
-                        snprintf(me->name, UTMP_NAME, "%s", ac.name);
-                        snprintf(me->tty, UTMP_TTY, "%s", "tty0");
-                    }
-                    munmap(u, UTMP_SIZE);
-                }
-                close(ufd);
-            }
-        }
 
         execve(ac.shell, argv, envp);
         printf("login: exec %s failed errno=%d\n", ac.shell, errno);

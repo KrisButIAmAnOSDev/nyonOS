@@ -49,7 +49,7 @@ static void futex_role(int argc, char **argv) {
         __sync_synchronize();
         *word = 99;
         for (int i = 0; i < 400 && res[FX_WAITER] == 0; i++) {
-            sys_futex((uint32_t *)word, ABI_FUTEX_WAKE, 0, 0);
+            sys_futex((uint32_t *)word, ABI_FUTEX_WAKE, 1, 0);
             sys_sleep(1);
         }
         res[FX_WAKER] = 100;
@@ -118,7 +118,7 @@ int main(int argc, char **argv) {
 
     volatile uint32_t word = 7;
     ck(sys_futex((uint32_t *)&word, ABI_FUTEX_WAIT, 9, 0), EAGAIN);
-    ck(sys_futex((uint32_t *)&word, ABI_FUTEX_WAKE, 0, 0), 0);
+    ck(sys_futex((uint32_t *)&word, ABI_FUTEX_WAKE, 1, 0), 0);
     ck(sys_futex((uint32_t *)0, ABI_FUTEX_WAKE, 0, 0), EINVAL);
     ck(sys_futex((uint32_t *)((ulong)&word + 1), ABI_FUTEX_WAKE, 0, 0), EINVAL);
 

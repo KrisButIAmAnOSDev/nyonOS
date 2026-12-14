@@ -31,10 +31,40 @@ sed -i 's|am_libbc_a_OBJECTS = getopt.$(OBJEXT) getopt1.$(OBJEXT) \\|am_libbc_a_
 sed -i '/vfprintf.$(OBJEXT) number.$(OBJEXT)/s/vfprintf.$(OBJEXT) //' "$BUILD/lib/Makefile"
 rm -f "$BUILD/lib/getopt.o" "$BUILD/lib/getopt1.o" "$BUILD/lib/vfprintf.o"
 
-if [ ! -f "$BUILD/bc/libmath.h" ] || ! grep -q '^{"' "$BUILD/bc/libmath.h"; then
-    (cd "$BUILD/bc" && bc -c "$SRC/bc/libmath.b" </dev/null > libmath.h && \
-        "$SRC/bc/fix-libmath_h" >/dev/null 2>&1)
-fi
+mkdir -p "$BUILD/bc"
+python3 - "$SRC/bc/libmath.b" "$BUILD/bc/libmath.h" <<'PYEOF'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+lines = open(src).read().splitlines()
+out = []
+for i, line in enumerate(lines):
+    esc = line.replace("\\", "\\\\").replace('"', '\\"')
+    if i == 0:
+        out.append('{"' + esc + '",')
+    elif i == len(lines) - 1:
+        out.append('"' + esc + '",0}')
+    else:
+        out.append('"' + esc + '",')
+open(dst, "w").write("\n".join(out) + "\n")
+PYEOF
+python3 - "$BUILD/bc/Makefile" <<'PYEOF'
+import sys
+path = sys.argv[1]
+lines = open(path).read().splitlines(keepends=True)
+out = []
+i = 0
+while i < len(lines):
+    if lines[i].startswith("libmath.h: libmath.b"):
+        out.append("libmath.h:\n")
+        out.append("\t@true\n")
+        i += 1
+        while i < len(lines) and lines[i].startswith("\t"):
+            i += 1
+        continue
+    out.append(lines[i])
+    i += 1
+open(path, "w").writelines(out)
+PYEOF
 
 cd "$BUILD"
 make -j6 LDFLAGS="-Wl,-dynamic-linker,/usr/lib/ld.so -Wl,-rpath,/usr/lib -L$SYSROOT/usr/local/lib" > /dev/null

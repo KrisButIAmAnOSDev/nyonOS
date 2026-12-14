@@ -12,6 +12,7 @@
 #include "arch/x86_64/ioapic/ioapic.h"
 #include "arch/x86_64/lapic/lapic.h"
 #include "arch/x86_64/cpu/cpu.h"
+#include "abi/abi.h"
 
 static inline uint64_t read_cr2(void) {
     uint64_t cr2;
@@ -56,9 +57,11 @@ void idt_init(void) {
         } else if (i == 1) {
             ist = 3;
             flags = 0xEE;
-        } else if (i == 0 || i == 6 || i == 12) {
+        } else if (i == 0 || i == 6) {
             ist = 5;
             flags = 0xEE;
+        } else if (i == 12) {
+            ist = 5;
         } else if (i == 13) {
             ist = 5;
         } else if (i == 14) {
@@ -93,6 +96,8 @@ void idt_reload(void) {
 void irq_install(uint8_t irq, irq_handler_t handler) {
     if (irq >= IRQ_COUNT) return;
     irq_handlers[irq] = handler;
+    if (handler && ioapic_available() && ioapic_irq_is_level(irq))
+        ioapic_set_mask(irq, false, 0);
 }
 
 void irq_dispatch(struct isr_frame* frame) {
@@ -111,20 +116,23 @@ void irq_dispatch(struct isr_frame* frame) {
     if (irq >= 8) pic_send_eoi(8);
     pic_send_eoi(0);
 
-    if (irq_handlers[irq]) irq_handlers[irq](frame);
-    if (!irq_handlers[irq]) spurious_irq_count++;
+    irq_handler_t h = irq_handlers[irq];
+    if (h) h(frame);
+    else spurious_irq_count++;
 
-    if (level) ioapic_set_mask(irq, false, 0);
+    if (level && h) ioapic_set_mask(irq, false, 0);
 }
 
 static int exception_signal(uint64_t vector) {
     switch (vector) {
-        case 0:  return 8;
-        case 6:  return 4;
-        case 8:
-        case 13:
-        case 14: return 11;
-        default: return 4;
+        case 0:  return ABI_SIGFPE;
+        case 1:  return ABI_SIGTRAP;
+        case 3:  return ABI_SIGTRAP;
+        case 6:  return ABI_SIGILL;
+        case 7:  return ABI_SIGFPE;
+        case 16: return ABI_SIGFPE;
+        case 17: return ABI_SIGBUS;
+        default: return ABI_SIGSEGV;
     }
 }
 
@@ -145,6 +153,13 @@ void exception_handler(struct isr_frame* frame) {
             return;
     }
 
+    if ((frame->cs & 3) == 0 && frame->interrupt_number == 14) {
+        struct task *kt = task_current();
+        if (kt && kt->vs && !(frame->error_code & 1) &&
+            vm_grow_stack(kt->vs, (vaddr_t)read_cr2()))
+            return;
+    }
+
     if ((frame->cs & 3) == 0 && usermode_recover_copy(frame)) return;
 
     if ((frame->cs & 3) == 3) {
@@ -156,6 +171,28 @@ void exception_handler(struct isr_frame* frame) {
         if (vector == 14 && t && t->vs &&
             vm_grow_stack(t->vs, (vaddr_t)read_cr2())) {
             return;
+        }
+
+        if (t) {
+            t->sig_pending |= 1ULL << (signal - 1);
+            task_sig_check(t, frame);
+            if (t->sig_in_handler) return;
+            if (t->sig_terminate) {
+                int tsig = t->term_signal ? t->term_signal : signal;
+                if (!t->expect_fault) {
+                    core_dump(t, frame, tsig);
+                    kprintf(PRINT_BOTH, "\ntask %s killed by signal %d (cpu vector 0x%llx)\n",
+                            name, tsig, (unsigned long long)vector);
+                    kprintf(PRINT_BOTH, "  faulting rip=0x%llx err=0x%llx cr2=0x%llx\n",
+                            (unsigned long long)frame->rip,
+                            (unsigned long long)frame->error_code,
+                            (unsigned long long)read_cr2());
+                }
+                task_exit_code(128 + tsig);
+            }
+            if (t->sig_act_handler[signal] == ABI_SIG_IGN) {
+                t->term_signal = (uint8_t)signal;
+            }
         }
 
         if (!t || !t->expect_fault) {

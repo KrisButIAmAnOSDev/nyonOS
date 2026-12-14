@@ -3,16 +3,23 @@
 
 static uint32_t shift_for(uint32_t size) {
     uint32_t s = 0;
-    while (((uint32_t)1 << s) < size) s++;
+    while (s < 31 && ((uint32_t)1 << s) < size) s++;
     return s;
 }
 
 bool block_valid(const block_device_t *dev, uint64_t lba, uint32_t count) {
     if (!dev || !dev->read || dev->sector_size == 0) return false;
     if (count == 0) return false;
-    if (lba > dev->sector_count) return false;
+    if (lba >= dev->sector_count) return false;
     if ((uint64_t)count > dev->sector_count - lba) return false;
     return true;
+}
+
+static bool part_range_ok(const partition_t *p, uint64_t lba, uint32_t count) {
+    if (!p || !p->parent || count == 0) return false;
+    if (lba >= p->dev.sector_count) return false;
+    if (p->start > UINT64_MAX - lba) return false;
+    return (uint64_t)count <= p->dev.sector_count - lba;
 }
 
 bool block_read(block_device_t *dev, uint64_t lba, uint32_t count, void *buf) {
@@ -87,11 +94,13 @@ bool block_bind_ata(block_device_t *out, int drive) {
 
 static bool part_read(void *ctx, uint64_t lba, uint32_t count, void *buf) {
     partition_t *p = (partition_t *)ctx;
+    if (!part_range_ok(p, lba, count)) return false;
     return block_read(p->parent, p->start + lba, count, buf);
 }
 
 static bool part_write(void *ctx, uint64_t lba, uint32_t count, const void *buf) {
     partition_t *p = (partition_t *)ctx;
+    if (!part_range_ok(p, lba, count)) return false;
     return block_write(p->parent, p->start + lba, count, buf);
 }
 

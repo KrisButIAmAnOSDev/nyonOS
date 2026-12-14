@@ -26,6 +26,7 @@
 #define FD_OPEN_READ     ABI_O_RDONLY
 #define FD_OPEN_WRITE    ABI_O_WRONLY
 #define FD_OPEN_CREATE   ABI_O_CREAT
+#define FD_OPEN_EXCL     ABI_O_EXCL
 #define FD_OPEN_TRUNC    ABI_O_TRUNC
 #define FD_OPEN_NONBLOCK ABI_O_NONBLOCK
 #define FD_OPEN_CLOEXEC  ABI_O_CLOEXEC
@@ -80,6 +81,8 @@
 #define KOBJ_RANDOM  12
 #define KOBJ_MEMFD   13
 #define KOBJ_SOCKET  14
+#define KOBJ_PTY_MASTER 15
+#define KOBJ_PTY_SLAVE  16
 
 struct task;
 struct kobject;

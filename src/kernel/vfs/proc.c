@@ -191,6 +191,7 @@ static uint32_t proc_gen_meminfo(char *buf, uint32_t cap) {
     size_t tagged = t_heap + t_cache + t_ptab + t_cow + t_elf + t_stack +
                     t_slab + t_user + t_buf;
     size_t untagged = os_pages > tagged ? os_pages - tagged : 0;
+    uint64_t avail_kb = free_kb + (uint64_t)t_cache * (PAGE_SIZE / 1024);
 
     int n = snprintf(buf, cap,
         "MemTotal:     %8llu kB\n"
@@ -218,7 +219,7 @@ static uint32_t proc_gen_meminfo(char *buf, uint32_t cap) {
         (unsigned long long)total_kb,
         (unsigned long long)free_kb,
         (unsigned long long)used_kb,
-        (unsigned long long)free_kb,
+        (unsigned long long)avail_kb,
         (unsigned long long)total,
         (unsigned long long)free_pages,
         (unsigned long long)reserved,

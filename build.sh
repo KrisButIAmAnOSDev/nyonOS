@@ -37,7 +37,8 @@ EXT2_MB=${EXT2_MB:-512}
 EXT2_STAGE=build/ext2-stage
 
 rm -rf "$EXT2_STAGE" build/ext2.img
-mkdir -p "$EXT2_STAGE/BIN" "$EXT2_STAGE/usr/share/terminfo" "$EXT2_STAGE/usr/lib" "$EXT2_STAGE/lib" "$EXT2_STAGE/SHM" "$EXT2_STAGE/test/SUB" "$EXT2_STAGE/test/docs" "$EXT2_STAGE/test/empty" "$EXT2_STAGE/etc" "$EXT2_STAGE/root"
+mkdir -p "$EXT2_STAGE/BIN" "$EXT2_STAGE/usr/share/terminfo" "$EXT2_STAGE/usr/lib" "$EXT2_STAGE/lib" "$EXT2_STAGE/SHM" "$EXT2_STAGE/test/SUB" "$EXT2_STAGE/test/docs" "$EXT2_STAGE/test/empty" "$EXT2_STAGE/etc" "$EXT2_STAGE/root" "$EXT2_STAGE/tmp"
+chmod 1777 "$EXT2_STAGE/tmp"
 
 MLIBC_LIBDIR=${NYONOS_MLIBC_LIBDIR:-/home/quan/kawkaw/nyonos-toolchain/sysroot/usr/local/lib}
 if [ -f "$MLIBC_LIBDIR/ld.so" ] && [ -f "$MLIBC_LIBDIR/libc.so" ]; then
@@ -47,6 +48,9 @@ if [ -f "$MLIBC_LIBDIR/ld.so" ] && [ -f "$MLIBC_LIBDIR/libc.so" ]; then
         cp "$lib" "$EXT2_STAGE/usr/lib/"
         cp "$lib" "$EXT2_STAGE/lib/"
     done
+    strip "$EXT2_STAGE/usr/lib/libc.so" "$EXT2_STAGE/lib/libc.so" 2>/dev/null || true
+    strip "$EXT2_STAGE/usr/lib/ld.so" "$EXT2_STAGE/lib/ld.so" 2>/dev/null || true
+    ln -sf ld.so "$EXT2_STAGE/lib/ld64.so.1"
 fi
 if [ -f src/user/libtest.so ]; then
     cp src/user/libtest.so "$EXT2_STAGE/usr/lib/libtest.so"
@@ -81,6 +85,8 @@ nyon:x:1000:1000:nyon:/:/BIN/bash
 testuser:x:1001:1001:testuser:/:/BIN/bash
 EOF
 
+printf '/BIN/bash\n' > "$EXT2_STAGE/etc/shells"
+printf 'root:x:0:\nnyon:x:1000:\ntestuser:x:1001:\n' > "$EXT2_STAGE/etc/group"
 printf 'nyonos\n' > "$EXT2_STAGE/etc/machine-id"
 
 cat > "$EXT2_STAGE/etc/accounts" <<'EOF'
@@ -111,6 +117,21 @@ if [ -f src/user/bin/asynctest ]; then
 fi
 if [ -f src/user/bin/mmaptest ]; then
     PROGRAMS="$PROGRAMS mmaptest"
+fi
+if [ -f src/user/bin/tcptest ]; then
+    PROGRAMS="$PROGRAMS tcptest"
+fi
+if [ -f src/user/bin/sshtest ]; then
+    PROGRAMS="$PROGRAMS sshtest"
+fi
+if [ -f src/user/bin/ptytest ]; then
+    PROGRAMS="$PROGRAMS ptytest"
+fi
+if [ -f src/user/bin/gcctest ]; then
+    PROGRAMS="$PROGRAMS gcctest"
+fi
+if [ -f src/user/bin/nanotest ]; then
+    PROGRAMS="$PROGRAMS nanotest"
 fi
 if [ -f src/user/bin/cpptest ]; then
     PROGRAMS="$PROGRAMS cpptest"
@@ -274,6 +295,17 @@ if [ -n "$FASTFETCH_BIN" ] && [ -f "$FASTFETCH_BIN" ]; then
     cp "$FASTFETCH_BIN" "$EXT2_STAGE/BIN/fastfetch"
 else
     echo "fastfetch: no binary found, /BIN/FASTFETCH will be missing" >&2
+fi
+
+for db in dropbear dropbearkey dbclient dropbearconvert; do
+    if [ -f tools/$db.bin ]; then
+        cp tools/$db.bin "$EXT2_STAGE/BIN/$db"
+    fi
+done
+
+if [ -d tools/gcc-nyonhost/usr/local ]; then
+    mkdir -p "$EXT2_STAGE/usr/local"
+    cp -r tools/gcc-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
 fi
 
 if [ -f tools/lua.bin ]; then

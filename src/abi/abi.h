@@ -27,6 +27,7 @@
 #define ABI_ENOMEM  (-12)
 #define ABI_ECHILD  (-10)
 #define ABI_WNOHANG 1
+#define ABI_WUNTRACED 2
 #define ABI_ENAMETOOLONG (-36)
 #define ABI_ENOSYS  (-38)
 #define ABI_ENOTEMPTY (-39)
@@ -39,6 +40,7 @@
 #define ABI_E2BIG  (-7)
 #define ABI_ELOOP  (-40)
 #define ABI_ENOEXEC (-8)
+#define ABI_EFBIG  (-27)
 
 #define ABI_SIG_DFL 0
 #define ABI_SIG_IGN 1
@@ -49,7 +51,11 @@
 #define ABI_SIGHUP  1
 #define ABI_SIGINT  2
 #define ABI_SIGQUIT 3
+#define ABI_SIGILL  4
+#define ABI_SIGTRAP 5
 #define ABI_SIGABRT 6
+#define ABI_SIGBUS  7
+#define ABI_SIGFPE  8
 #define ABI_SIGKILL 9
 #define ABI_SIGUSR1 10
 #define ABI_SIGSEGV 11
@@ -60,6 +66,8 @@
 #define ABI_SIGCONT 18
 #define ABI_SIGSTOP 19
 #define ABI_SIGTSTP 20
+#define ABI_SIGURG  23
+#define ABI_SIGWINCH 28
 
 struct sys_sigaction {
     uint64_t handler;
@@ -101,6 +109,7 @@ struct sys_fb {
 #define ABI_O_WRONLY    0x1
 #define ABI_O_RDWR      0x2
 #define ABI_O_CREAT     0x40
+#define ABI_O_EXCL      0x80
 #define ABI_O_TRUNC     0x200
 #define ABI_O_DIRECTORY 0x10000
 #define ABI_O_NONBLOCK  0x800

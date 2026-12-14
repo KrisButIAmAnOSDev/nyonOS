@@ -20,16 +20,11 @@ static int64_t eventfd_read_at(struct kobject *o, void *ubuf, uint32_t len, uint
     if (len < 8) return FD_EINVAL;
     if (ef->counter == 0) return FD_EAGAIN;
 
-    uint64_t val;
-    if (ef->semaphore) {
-        ef->counter--;
-        val = 1;
-    } else {
-        val = ef->counter;
-        ef->counter = 0;
-    }
+    uint64_t val = ef->semaphore ? 1 : ef->counter;
 
     if (!copyout(ubuf, &val, 8)) return FD_EFAULT;
+    if (ef->semaphore) ef->counter--;
+    else ef->counter = 0;
     return 8;
 }
 

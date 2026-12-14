@@ -96,10 +96,39 @@ void core_dump(struct task *t, struct isr_frame *frame, int signal) {
     for (size_t i = 0; i < t->vs->region_count && nregions < CORE_MAX_REGIONS; i++) {
         struct vm_region *reg = &t->vs->regions[i];
         if (reg->backing == VM_BACKING_NONE) continue;
-        regions[nregions].start = reg->start;
-        regions[nregions].end = reg->end;
-        regions[nregions].prot = reg->prot;
-        nregions++;
+        if (!reg->demand) {
+            regions[nregions].start = reg->start;
+            regions[nregions].end = reg->end;
+            regions[nregions].prot = reg->prot;
+            nregions++;
+            continue;
+        }
+        /*
+         * Demand reservations can be hundreds of megabytes of
+         * untouched holes; dump only the pages that are present.
+         */
+        vaddr_t run_start = 0;
+        bool in_run = false;
+        for (vaddr_t va = reg->start; va < reg->end && nregions < CORE_MAX_REGIONS; va += PAGE_SIZE) {
+            uint64_t e = vmm_query_in(t->vs->pml4, va);
+            bool present = (e & PAGE_PRESENT) != 0;
+            if (present && !in_run) {
+                run_start = va;
+                in_run = true;
+            } else if (!present && in_run) {
+                regions[nregions].start = run_start;
+                regions[nregions].end = va;
+                regions[nregions].prot = reg->prot;
+                nregions++;
+                in_run = false;
+            }
+        }
+        if (in_run && nregions < CORE_MAX_REGIONS) {
+            regions[nregions].start = run_start;
+            regions[nregions].end = reg->end;
+            regions[nregions].prot = reg->prot;
+            nregions++;
+        }
     }
 
     elf_note_hdr nh = { .namesz = 5, .descsz = sizeof(elf_prstatus), .type = NT_PRSTATUS };

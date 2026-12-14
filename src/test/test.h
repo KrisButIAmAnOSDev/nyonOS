@@ -36,6 +36,11 @@ void tty_cc_test(void);
 void sys_test(void);
 void shell_run(void);
 void thread_test(void);
+void tcp_test(void);
+void ssh_test(void);
+void pty_test(void);
+void gcc_test(void);
+void nano_test(void);
 void mlibc_hello_test(void);
 void tty_isolation_test(vaddr_t a_rip, vaddr_t b_rip, vaddr_t c_rip,
                         size_t code_bytes, size_t code_pages);

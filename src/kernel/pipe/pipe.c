@@ -52,6 +52,10 @@ static int64_t pipe_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_
     }
 
     n = len < p->count ? len : p->count;
+    if (user_valid_range(dst, n) != n) {
+        lock_release(LOCK_PIPE, &pipe_lock);
+        return FD_EFAULT;
+    }
     head = p->head;
     first = p->cap - head;
     if (first > n) first = n;
@@ -92,6 +96,8 @@ static int64_t pipe_write_at(struct kobject *o, const void *ubuf, uint32_t len, 
 
     if (p->read_ends == 0) {
         lock_release(LOCK_PIPE, &pipe_lock);
+        struct task *t = task_current();
+        if (t) task_signal_post(t, ABI_SIGPIPE);
         return FD_EPIPE;
     }
 
@@ -107,6 +113,10 @@ static int64_t pipe_write_at(struct kobject *o, const void *ubuf, uint32_t len, 
     }
 
     n = len < space ? len : space;
+    if (user_valid_range(src, n) != n) {
+        lock_release(LOCK_PIPE, &pipe_lock);
+        return FD_EFAULT;
+    }
     tail = (p->head + p->count) % p->cap;
     first = p->cap - tail;
     if (first > n) first = n;

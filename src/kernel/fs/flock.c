@@ -68,18 +68,26 @@ int fs_lock_set(uint32_t pid, uint64_t key, int type, uint64_t start, uint64_t e
     }
 }
 
-int fs_lock_get(uint32_t pid, uint64_t key, int *type, uint64_t *start, uint64_t *end) {
+int fs_lock_get(uint32_t pid, uint64_t key, int qtype, uint64_t start, uint64_t end,
+                int *type, uint64_t *lstart, uint64_t *lend, uint32_t *owner) {
+    *type = ABI_F_UNLCK;
+    *lstart = 0;
+    *lend = 0;
+    *owner = 0;
+    if (qtype == ABI_F_UNLCK) return 0;
     lock_acquire(LOCK_FS, &flock_lock);
     for (uint32_t i = 0; i < FLOCK_MAX; i++) {
         struct flock_rec *r = &flocks[i];
         if (!r->used || r->pid == pid || r->key != key) continue;
+        if (!flock_overlap(start, end, r->start, r->end)) continue;
+        if (qtype != ABI_F_WRLCK && r->type != ABI_F_WRLCK) continue;
         *type = r->type;
-        *start = r->start;
-        *end = r->end;
+        *lstart = r->start;
+        *lend = r->end;
+        *owner = r->pid;
         lock_release(LOCK_FS, &flock_lock);
         return 0;
     }
-    *type = ABI_F_UNLCK;
     lock_release(LOCK_FS, &flock_lock);
     return 0;
 }

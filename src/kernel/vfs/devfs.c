@@ -3,6 +3,7 @@
 #include "graphics/video/video.h"
 #include "kernel/mm/vmm/vmm.h"
 #include "kernel/uaccess/uaccess.h"
+#include "kernel/fd/pty.h"
 
 #define DEVFS_MAX_ENTRIES 16
 
@@ -23,7 +24,9 @@ static const devfs_entry_t devfs_root_entries[] = {
     { "RANDOM", DEVFS_DEV_RANDOM, false, 0 },
     { "URANDOM", DEVFS_DEV_URANDOM, false, 0 },
     { "PCM0", DEVFS_DEV_PCM0, false, 0 },
-    { "INPUT", 0, true, 0 },
+    { "INPUT", DEVFS_DEV_INPUT_DIR, true, 0 },
+    { "PTMX", DEVFS_DEV_PTMX, false, 0 },
+    { "PTS", DEVFS_DEV_PTS_DIR, true, 0 },
 };
 
 static const devfs_entry_t devfs_input_entries[] = {
@@ -42,16 +45,28 @@ static void devfs_fill(fs_node_t *out, const devfs_entry_t *e) {
     out->dir_index = 0;
     out->ops = devfs_ops();
     out->dev_id = e->dev_id;
+    out->mode = e->is_dir ? 0755 : 0666;
+    out->uid = 0;
+    out->gid = 0;
+    out->mode_valid = true;
+    out->cache_key = 0;
 }
 
 static const devfs_entry_t *devfs_table(const fs_node_t *dir, uint32_t *n_out) {
     if (!dir || !dir->is_dir) return NULL;
     if (dir->is_root) {
-        *n_out = 10;
+        *n_out = 12;
         return devfs_root_entries;
     }
-    *n_out = 1;
-    return devfs_input_entries;
+    if (dir->dev_id == DEVFS_DEV_INPUT_DIR) {
+        *n_out = 1;
+        return devfs_input_entries;
+    }
+    return NULL;
+}
+
+static inline char devfs_fold(char c) {
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
 }
 
 static bool devfs_find(const fs_node_t *dir, const char *name, fs_node_t *out) {
@@ -65,7 +80,7 @@ static bool devfs_find(const fs_node_t *dir, const char *name, fs_node_t *out) {
         const char *a = tab[i].name;
         const char *b = name;
         uint32_t j = 0;
-        while (a[j] && b[j] && (a[j] | 0x20) == (b[j] | 0x20)) j++;
+        while (a[j] && b[j] && devfs_fold(a[j]) == devfs_fold(b[j])) j++;
         if (!a[j] && !b[j]) {
             devfs_fill(out, &tab[i]);
             return true;
@@ -76,6 +91,27 @@ static bool devfs_find(const fs_node_t *dir, const char *name, fs_node_t *out) {
 
 static bool devfs_iterate(const fs_node_t *dir, uint32_t index, fs_node_t *out) {
     if (!dir || !out) return false;
+
+    if (!dir->is_root && dir->dev_id == DEVFS_DEV_PTS_DIR) {
+        uint32_t idx = 0;
+        if (!pty_index_at(index, &idx)) return false;
+        devfs_entry_t e;
+        char numbuf[12];
+        uint32_t nn = 0;
+        uint32_t v = idx;
+        char rev[12];
+        uint32_t rn = 0;
+        do { rev[rn++] = (char)('0' + (v % 10)); v /= 10; } while (v);
+        while (rn) numbuf[nn++] = rev[--rn];
+        numbuf[nn] = 0;
+        e.name = numbuf;
+        e.dev_id = DEVFS_DEV_PTS_SLAVE;
+        e.is_dir = false;
+        e.size = 0;
+        devfs_fill(out, &e);
+        out->cluster = idx;
+        return true;
+    }
 
     uint32_t n;
     const devfs_entry_t *tab = devfs_table(dir, &n);
@@ -100,6 +136,11 @@ static bool devfs_lookup(const char *path, fs_node_t *out) {
     cur.dir_index = 0;
     cur.ops = devfs_ops();
     cur.dev_id = 0;
+    cur.mode = 0755;
+    cur.uid = 0;
+    cur.gid = 0;
+    cur.mode_valid = true;
+    cur.cache_key = 0;
 
     const char *p = path;
     while (*p == '/') p++;
@@ -119,8 +160,26 @@ static bool devfs_lookup(const char *path, fs_node_t *out) {
         while (*p == '/') p++;
 
         fs_node_t found;
-        if (!devfs_find(&cur, comp, &found)) return false;
-        cur = found;
+        if (!cur.is_root && cur.dev_id == DEVFS_DEV_PTS_DIR) {
+            uint32_t idx = 0;
+            bool numeric = true;
+            for (uint32_t i = 0; comp[i]; i++) {
+                if (comp[i] < '0' || comp[i] > '9') { numeric = false; break; }
+                idx = idx * 10 + (uint32_t)(comp[i] - '0');
+            }
+            if (!numeric || !pty_index_used(idx)) return false;
+            devfs_entry_t e;
+            e.name = comp;
+            e.dev_id = DEVFS_DEV_PTS_SLAVE;
+            e.is_dir = false;
+            e.size = 0;
+            devfs_fill(&found, &e);
+            found.cluster = idx;
+            cur = found;
+        } else {
+            if (!devfs_find(&cur, comp, &found)) return false;
+            cur = found;
+        }
 
         if (!*p) {
             *out = cur;
@@ -149,9 +208,9 @@ static bool devfs_read(const fs_node_t *node, uint32_t offset, void *buf, uint32
             uint64_t total = (uint64_t)info.pitch * info.height;
             if ((uint64_t)offset >= total) return false;
             if ((uint64_t)len > total - offset) len = (uint32_t)(total - offset);
-            const uint8_t *fb = (const uint8_t *)(vmm_hhdm_offset +
-                                (info.phys & ~(uint64_t)(PAGE_SIZE - 1)));
-            return copyout(buf, fb + offset, len);
+            const uint8_t *fb = (const uint8_t *)(vmm_hhdm_offset + info.phys);
+            memcpy(buf, fb + offset, len);
+            return true;
         }
         default:
             return false;
@@ -172,9 +231,8 @@ static int devfs_write(fs_node_t *node, uint32_t offset, const void *buf, uint32
             uint64_t total = (uint64_t)info.pitch * info.height;
             if ((uint64_t)offset >= total) return -1;
             if ((uint64_t)len > total - offset) len = (uint32_t)(total - offset);
-            uint8_t *fb = (uint8_t *)(vmm_hhdm_offset +
-                          (info.phys & ~(uint64_t)(PAGE_SIZE - 1)));
-            if (!copyin(fb + offset, buf, len)) return -1;
+            uint8_t *fb = (uint8_t *)(vmm_hhdm_offset + info.phys);
+            memcpy(fb + offset, buf, len);
             return (int)len;
         }
         default:
@@ -182,11 +240,23 @@ static int devfs_write(fs_node_t *node, uint32_t offset, const void *buf, uint32
     }
 }
 
+static int devfs_chmod(fs_node_t *node, uint32_t mode) {
+    (void)node; (void)mode;
+    return 0;
+}
+
+static int devfs_chown(fs_node_t *node, int uid, int gid) {
+    (void)node; (void)uid; (void)gid;
+    return 0;
+}
+
 static const struct fs_ops devfs_ops_table = {
     .iterate = devfs_iterate,
     .lookup = devfs_lookup,
     .read = devfs_read,
     .write = devfs_write,
+    .chmod = devfs_chmod,
+    .chown = devfs_chown,
 };
 
 const struct fs_ops *devfs_ops(void) {

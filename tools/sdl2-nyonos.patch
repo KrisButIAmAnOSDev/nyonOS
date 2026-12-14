@@ -276,7 +276,11 @@
 +    total = (size_t)sc.size;
 +    fb = (void *)(uintptr_t)sc.phys;
 +    map = (struct nyonos_fbmap *)SDL_malloc(sizeof(*map));
-+    if (!map) return -1;
++    if (!map) {
++        ioctl(fd, 0x4683, &sc.id);
++        munmap(fb, (total + 4095) & ~(size_t)4095);
++        return -1;
++    }
 +    map->addr = fb;
 +    map->size = total;
 +    map->id = sc.id;
@@ -304,8 +308,14 @@
 +    return 0;
 +}
 +
++#define NYONOS_SCREEN_DESTROY 0x4683
++
 +static void NYONOS_DestroyWindowFramebuffer(_THIS, SDL_Window *window) {
 +    struct nyonos_fbmap *map = (struct nyonos_fbmap *)SDL_SetWindowData(window, "_SDL_NyonosFB", NULL);
++    if (!map) return;
++    int fd = (int)(intptr_t)_this->driverdata;
++    if (fd >= 0) ioctl(fd, NYONOS_SCREEN_DESTROY, &map->id);
++    if (map->addr) munmap(map->addr, (map->size + 4095) & ~(size_t)4095);
 +    SDL_free(map);
 +}
 +

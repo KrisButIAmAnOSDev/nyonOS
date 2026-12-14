@@ -19,11 +19,16 @@ static void ubsan_report(const char *what, void *data) {
 
 void __ubsan_handle_type_mismatch_v1(void *data, uintptr_t ptr) {
     struct task *t = task_current();
+    if (!data) {
+        kprintf(PRINT_SERIAL, "UBSAN: type mismatch (no data, pid=%u)\n", t ? t->pid : 0);
+        return;
+    }
     struct ubsan_source_location *loc = (struct ubsan_source_location *)data;
     uint8_t log_align = *(uint8_t *)((uint8_t *)data + 24);
     uint8_t kind = *(uint8_t *)((uint8_t *)data + 25);
     const char *reason = kind == 0 ? "load" : kind == 1 ? "store" : "member";
-    const char *detail = !ptr ? "null" : (ptr & ((1UL << log_align) - 1)) ? "misaligned" : "too-small";
+    uintptr_t mask = log_align < 64 ? (((uintptr_t)1 << log_align) - 1) : UINTPTR_MAX;
+    const char *detail = !ptr ? "null" : (ptr & mask) ? "misaligned" : "too-small";
     kprintf(PRINT_SERIAL, "UBSAN: type mismatch %s %s at %s:%u (pid=%u)\n",
             reason, detail, loc->filename ? loc->filename : "?", loc->line, t ? t->pid : 0);
 }

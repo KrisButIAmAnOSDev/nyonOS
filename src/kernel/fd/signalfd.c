@@ -67,13 +67,13 @@ static int64_t signalfd_read_at(struct kobject *o, void *ubuf, uint32_t len, uin
     if (!match) return FD_EAGAIN;
 
     int s = __builtin_ctzll(match) + 1;
-    t->sig_pending &= ~(1ULL << (s - 1));
 
     struct sys_signalfd_siginfo info;
     memset(&info, 0, sizeof info);
     info.ssi_signo = (uint32_t)s;
 
     if (!copyout(ubuf, &info, sizeof info)) return FD_EFAULT;
+    t->sig_pending &= ~(1ULL << (s - 1));
     return (int64_t)sizeof info;
 }
 

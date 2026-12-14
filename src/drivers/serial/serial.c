@@ -1,5 +1,8 @@
 #include "serial.h"
 #include "kernel/sync/preempt.h"
+#include "kernel/sync/sync.h"
+
+static spinlock_t serial_lock = SPINLOCK_INIT;
 
 static inline void outb(uint16_t port, uint8_t val) {
     __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -30,22 +33,22 @@ static int serial_wait_tx(void) {
 }
 
 void serial_putchar(char c) {
-
-    preempt_disable();
+    uint64_t flags;
+    spin_lock_irqsave(&serial_lock, &flags);
 
     if (c == '\n') {
         if (!serial_wait_tx()) {
-            preempt_enable();
+            spin_unlock_irqrestore(&serial_lock, flags);
             return;
         }
         outb(0x3F8, '\r');
     }
 
     if (!serial_wait_tx()) {
-        preempt_enable();
+        spin_unlock_irqrestore(&serial_lock, flags);
         return;
     }
     outb(0x3F8, (uint8_t)c);
 
-    preempt_enable();
+    spin_unlock_irqrestore(&serial_lock, flags);
 }

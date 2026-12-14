@@ -51,8 +51,18 @@ static void alloc_dma(void) {
         kprintf(PRINT_SERIAL, "AC97: audio buffer alloc failed\n");
         return;
     }
-    if (!pmm_dma_alloc(&bdl_phys, 1) || !pmm_dma_alloc(&status_phys, 1)) {
-        kprintf(PRINT_SERIAL, "AC97: BDL/status alloc failed\n");
+    if (!pmm_dma_alloc(&bdl_phys, 1)) {
+        kprintf(PRINT_SERIAL, "AC97: BDL alloc failed\n");
+        pmm_free(audio_phys, AUDIO_BUFSZ / PAGE_SIZE);
+        audio_phys = 0;
+        return;
+    }
+    if (!pmm_dma_alloc(&status_phys, 1)) {
+        kprintf(PRINT_SERIAL, "AC97: status alloc failed\n");
+        pmm_free(bdl_phys, 1);
+        bdl_phys = 0;
+        pmm_free(audio_phys, AUDIO_BUFSZ / PAGE_SIZE);
+        audio_phys = 0;
         return;
     }
     uint32_t *bdl = (uint32_t *)(vmm_hhdm_offset + bdl_phys);
@@ -85,8 +95,8 @@ bool ac97_init(void) {
         outw(nam_base + NAM_EXT_CTRL, 1);
         outw(nam_base + NAM_PCM_RATE, (uint16_t)cur_rate);
     }
-    detected = true;
     alloc_dma();
+    detected = audio_phys && bdl_phys && status_phys;
     void *ops = 0, *obj = 0;
     ac97_get_ops(&ops, &obj);
     kobject_init((struct kobject *)obj, KOBJ_TYPE_ANY,
@@ -111,6 +121,7 @@ static void ac97_stop_hw(void) {
 
 void ac97_irq(struct isr_frame *frame) {
     (void)frame;
+    if (!detected || !nabm_base || !status_phys) return;
     outw(nabm_base + NABM_BOX + NABM_STATUS, 0x1C);
     struct audio_status *st = (struct audio_status *)(vmm_hhdm_offset + status_phys);
     st->hw_ptr = (st->hw_ptr + AUDIO_BUFSZ / 2) % AUDIO_BUFSZ;
@@ -156,13 +167,16 @@ static int ac97_mmap(struct kobject *o, uint64_t hint, uint64_t len, uint8_t pro
     if (!t || !t->vs) return -22;
     vaddr_t base = 0;
     if (!vm_find_free(t->vs, 0x10000000, 0x40000000, len, &base)) return -12;
-    uint64_t flags = VMM_USER_EXEC_FLAGS;
+    size_t pages = (size_t)((len + PAGE_SIZE - 1) / PAGE_SIZE);
+    uint64_t flags = VMM_USER_FLAGS;
     if (!(prot & VM_PROT_WRITE)) flags &= ~PAGE_WRITE;
-    if (!vmm_map_frames(t->vs->pml4, base, audio_phys, (len + PAGE_SIZE - 1) / PAGE_SIZE, flags, false, false))
+    if (!vmm_map_frames(t->vs->pml4, base, audio_phys, pages, flags,
+                        !!(prot & VM_PROT_EXEC), false))
         return -12;
-    if (vm_region_add(t->vs, base, base + ((len + PAGE_SIZE - 1) / PAGE_SIZE) * PAGE_SIZE,
-                      prot, VM_BACKING_PHYS) != 0)
+    if (vm_region_add(t->vs, base, base + pages * PAGE_SIZE, prot, VM_BACKING_PHYS) != 0) {
+        vmm_unmap_from(t->vs->pml4, base, pages);
         return -12;
+    }
     *out = base;
     return 0;
 }

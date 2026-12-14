@@ -6,8 +6,12 @@
 
 static const char *lock_names[LOCK_COUNT] = {
     "none", "fs_lock", "ata_lock", "sched_lock", "fd_lock", "pipe_lock",
-    "heap_lock", "vmm_lock", "pmm_lock", "crypto_lock"
+    "heap_lock", "vmm_lock", "pmm_lock", "crypto_lock", "pcache_lock"
 };
+
+#define LOCK_SLEEPS_MASK ((1u << LOCK_FS) | (1u << LOCK_ATA) | \
+                          (1u << LOCK_FD) | (1u << LOCK_PIPE) | (1u << LOCK_PCACHE) | \
+                          (1u << LOCK_HEAP))
 
 const char *lock_name(lock_id_t id) {
     if (id <= LOCK_NONE || id >= LOCK_COUNT) return "invalid";
@@ -24,9 +28,12 @@ uint32_t sync_lock_depth(void) {
     return cpu_self()->lock_depth;
 }
 
+void vmm_shootdown_ack(void);
+
 void spin_lock(spinlock_t *l) {
     preempt_disable();
     while (atomic_flag_test_and_set_explicit(&l->f, memory_order_acquire)) {
+        vmm_shootdown_ack();
         preempt_enable();
         __builtin_ia32_pause();
         preempt_disable();
@@ -65,6 +72,11 @@ static void lock_panic(const char *what, lock_id_t a, lock_id_t b) {
 
 void lock_acquire(lock_id_t id, spinlock_t *l) {
     uint32_t bit = 1u << id;
+    uint64_t flags = 0;
+    bool irq_off = !(LOCK_SLEEPS_MASK & bit);
+
+    if (irq_off) __asm__ volatile("pushfq; pop %0; cli" : "=r"(flags) :: "memory");
+
     struct percpu *s = cpu_self();
 
     if (s->held_mask & bit) {
@@ -82,6 +94,7 @@ void lock_acquire(lock_id_t id, spinlock_t *l) {
     }
 
     spin_lock(l);
+    s->lock_flags[s->lock_depth] = flags;
     s->held_mask |= bit;
     s->lock_depth++;
 }
@@ -96,6 +109,8 @@ void lock_release(lock_id_t id, spinlock_t *l) {
 
     s->held_mask &= ~bit;
     s->lock_depth--;
+    uint64_t flags = s->lock_flags[s->lock_depth];
 
     spin_unlock(l);
+    if (!(LOCK_SLEEPS_MASK & bit) && (flags & 0x200)) __asm__ volatile("sti" ::: "memory");
 }

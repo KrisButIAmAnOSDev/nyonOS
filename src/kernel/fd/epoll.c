@@ -20,6 +20,7 @@ struct epoll_item {
 struct epoll {
     struct kobject obj;
     struct epoll_item *items;
+    struct epoll_item *scan;
     spinlock_t lock;
 };
 
@@ -84,6 +85,7 @@ int epoll_ctl(int epfd, int op, int fd, const void *event) {
     spin_lock(&ep->lock);
 
     if (op == ABI_EPOLL_CTL_ADD) {
+        if (fd == epfd) { r = FD_EINVAL; spin_unlock(&ep->lock); kobject_put(epo); return r; }
         struct epoll_item *it = ep->items;
         while (it) {
             if (it->fd == fd) break;
@@ -120,6 +122,7 @@ int epoll_ctl(int epfd, int op, int fd, const void *event) {
         if (!it) {
             r = FD_ENOENT;
         } else {
+            if (ep->scan == it) ep->scan = it->next;
             kobject_put(it->target);
             kfree(it);
         }
@@ -162,9 +165,25 @@ int epoll_wait(int epfd, void *events, int maxevents, int timeout_ms) {
 
     for (;;) {
         int ready = 0;
+        struct epoll_item *snap[64];
+        int nsnap = 0;
 
         spin_lock(&ep->lock);
-        for (struct epoll_item *it = ep->items; it && ready < maxevents; it = it->next) {
+        struct epoll_item *start = ep->scan ? ep->scan : ep->items;
+        for (struct epoll_item *it = start; it && nsnap < 64; it = it->next) {
+            kobject_get(it->target);
+            snap[nsnap++] = it;
+        }
+        if (nsnap < 64) {
+            for (struct epoll_item *it = ep->items; it && it != start && nsnap < 64; it = it->next) {
+                kobject_get(it->target);
+                snap[nsnap++] = it;
+            }
+        }
+        spin_unlock(&ep->lock);
+
+        for (int i = 0; i < nsnap && ready < maxevents; i++) {
+            struct epoll_item *it = snap[i];
             uint16_t revents = 0;
             if (it->target->ops && it->target->ops->poll_ready)
                 it->target->ops->poll_ready(it->target, it->events, &revents);
@@ -176,9 +195,12 @@ int epoll_wait(int epfd, void *events, int maxevents, int timeout_ms) {
                 kbuf[ready].events = ev;
                 kbuf[ready].data = it->data;
                 ready++;
+                spin_lock(&ep->lock);
+                ep->scan = it->next ? it->next : ep->items;
+                spin_unlock(&ep->lock);
             }
         }
-        spin_unlock(&ep->lock);
+        for (int i = 0; i < nsnap; i++) kobject_put(snap[i]->target);
 
         if (ready) {
             kobject_put(epo);
@@ -214,6 +236,7 @@ void epoll_remove_fd(struct task *t, int fd) {
             if ((*pp)->fd == fd) {
                 struct epoll_item *it = *pp;
                 *pp = it->next;
+                if (ep->scan == it) ep->scan = it->next;
                 kobject_put(it->target);
                 kfree(it);
             } else {

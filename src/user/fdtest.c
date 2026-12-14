@@ -451,7 +451,7 @@ int main(void) {
 
             struct fl gl;
             zeromem(&gl, sizeof gl);
-            gl.type = 2;
+            gl.type = 1;
             gl.whence = 0;
             gl.start = 0;
             gl.len = 16;
@@ -465,7 +465,7 @@ int main(void) {
                 int cfd = (int)sys_open("/LOCK.TXT", O_RDWR);
                 struct fl cg;
                 zeromem(&cg, sizeof cg);
-                cg.type = 2;
+                cg.type = 1;
                 cg.whence = 0;
                 cg.start = 0;
                 cg.len = 16;

@@ -29,6 +29,9 @@ typedef struct {
     uint64_t sectors;
     bool lba48;
     uint64_t lba48_sectors;
+    bool dma_ok;
+    bool dma_candidate;
+    uint8_t dma_mode;
 } ata_drive_t;
 
 bool ata_init(void);

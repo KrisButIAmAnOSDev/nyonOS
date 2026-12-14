@@ -278,6 +278,7 @@ void keyboard_handler(struct isr_frame *frame) {
             if (gfx) {
                 gfx->exit_code = 128 + csig;
                 gfx->sig_terminate = true;
+                gfx->term_signal = (uint8_t)csig;
                 gfx->blocked = false;
             }
             return;
