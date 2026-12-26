@@ -29,10 +29,12 @@
 #define EXT2_S_IFDIR 0x4000
 #define EXT2_S_IFREG 0x8000
 #define EXT2_S_IFLNK 0xA000
+#define EXT2_S_IFIFO 0x1000
 
 #define EXT2_FT_REG  1
 #define EXT2_FT_DIR  2
 #define EXT2_FT_LNK  7
+#define EXT2_FT_FIFO 5
 
 typedef struct {
     block_device_t *dev;
@@ -155,6 +157,14 @@ static bool e2_read_at(uint64_t off, void *buf, uint32_t len) {
     return ok;
 }
 
+static bool e2_write_block_run(uint32_t first, uint32_t count, const void *buf) {
+    if (!e2.mounted || !buf || !count) return false;
+    if (first >= e2.blocks_count || count > e2.blocks_count - first) return false;
+    uint32_t sectors = e2.block_size / 512;
+    uint64_t lba = (uint64_t)first * sectors;
+    return block_write(e2.dev, lba, (uint16_t)(sectors * count), buf);
+}
+
 static bool e2_write_block(uint32_t block, const void *buf) {
     if (!e2.mounted || !buf) return false;
     if (block >= e2.blocks_count) return false;
@@ -261,9 +271,21 @@ static uint32_t e2_group_first_block(uint32_t g) {
 static uint8_t e2_bm_buf[8192];
 
 static struct { uint32_t blk; uint8_t data[EXT2_BLOCK_MAX]; } e2_bmcache;
+static bool e2_bmcache_dirty;
+
+static bool e2_bmcache_flush(void) {
+    if (!e2_bmcache_dirty || !e2_bmcache.blk) {
+        e2_bmcache_dirty = false;
+        return true;
+    }
+    if (!e2_write_block(e2_bmcache.blk, e2_bmcache.data)) return false;
+    e2_bmcache_dirty = false;
+    return true;
+}
 
 static uint8_t *e2_bitmap_block(uint32_t block) {
     if (e2_bmcache.blk == block) return e2_bmcache.data;
+    if (!e2_bmcache_flush()) return NULL;
     if (!e2_read_block(block, e2_bmcache.data)) return NULL;
     e2_bmcache.blk = block;
     return e2_bmcache.data;
@@ -291,7 +313,7 @@ static bool e2_bitmap_store(uint32_t bitmap_block, uint32_t bits) {
         uint8_t *b = e2_bitmap_block(bitmap_block + i);
         if (!b) return false;
         memcpy(b, e2_bm_buf + i * e2.block_size, e2.block_size);
-        if (!e2_write_block(bitmap_block + i, b)) return false;
+        e2_bmcache_dirty = true;
     }
     return true;
 }
@@ -656,6 +678,7 @@ static void e2_fill_node(fs_node_t *out, uint32_t ino, const uint8_t *inode,
     }
     out->attr = (is_dir ? FS_ATTR_DIRECTORY : 0) | (ro ? FS_ATTR_READ_ONLY : 0);
     if ((mode & EXT2_S_IFMT) == EXT2_S_IFLNK) out->attr |= FS_ATTR_SYMLINK;
+    if ((mode & EXT2_S_IFMT) == EXT2_S_IFIFO) out->attr |= FS_ATTR_FIFO;
     out->cluster = ino;
     out->dir_cluster = ino;
     out->dir_index = 0;
@@ -669,6 +692,9 @@ static void e2_fill_node(fs_node_t *out, uint32_t ino, const uint8_t *inode,
     out->uid = rd16(inode + 2);
     out->gid = rd16(inode + 24);
     out->mode_valid = true;
+    out->atime = (int64_t)rd32(inode + 8);
+    out->ctime = (int64_t)rd32(inode + 12);
+    out->mtime = (int64_t)rd32(inode + 16);
 }
 
 static bool e2_node_from_inode(uint32_t ino, const char *name, fs_node_t *out) {
@@ -1064,6 +1090,32 @@ static int e2_write_locked(fs_node_t *node, uint32_t offset, const void *buf, ui
         uint32_t boff = off % e2.block_size;
         uint32_t chunk = e2.block_size - boff;
         if (chunk > remaining) chunk = remaining;
+
+        if (boff == 0 && chunk == e2.block_size) {
+            uint32_t run = 0;
+            uint32_t first_blk = 0;
+            while (remaining - run * e2.block_size >= e2.block_size && run < 64) {
+                uint32_t blk2;
+                if (!e2_map_block_alloc(inode, lblk + run, &blk2)) break;
+                if (run == 0) first_blk = blk2;
+                else if (blk2 != first_blk + run) break;
+                run++;
+            }
+            if (run) {
+                if (!e2_write_block_run(first_blk, run, in)) {
+                    uint32_t *sz = (uint32_t *)(inode + 4);
+                    if (off > *sz) *sz = off;
+                    e2_write_inode(node->cluster, inode);
+                    node->size = *sz;
+                    return off > offset ? (int)(off - offset) : ABI_EIO;
+                }
+                uint32_t done_bytes = run * e2.block_size;
+                in += done_bytes;
+                remaining -= done_bytes;
+                off += done_bytes;
+                continue;
+            }
+        }
 
         uint32_t blk;
         if (!e2_map_block_alloc(inode, lblk, &blk)) {
@@ -1555,7 +1607,9 @@ static int e2_create_locked(const char *path, fs_node_t *out, uint32_t mode, uin
     memset(inode, 0, sizeof inode);
     e2_stamp_generation(inode);
     uint16_t *modep = (uint16_t *)(inode + 0);
-    *modep = 0x8000 | (mode & 07777);
+    uint16_t type_bits = (uint16_t)(mode & 0xF000);
+    if (!type_bits) type_bits = EXT2_S_IFREG;
+    *modep = type_bits | (mode & 07777);
     uint16_t *uidp = (uint16_t *)(inode + 2);
     *uidp = (uint16_t)uid;
     uint16_t *gidp = (uint16_t *)(inode + 24);
@@ -1574,7 +1628,7 @@ static int e2_create_locked(const char *path, fs_node_t *out, uint32_t mode, uin
         return ABI_EIO;
     }
 
-    if (!e2_dir_add(&dir, ino, EXT2_FT_REG, name)) {
+    if (!e2_dir_add(&dir, ino, type_bits == EXT2_S_IFIFO ? EXT2_FT_FIFO : EXT2_FT_REG, name)) {
         e2_free_inode(ino);
         return ABI_ENOSPC;
     }
@@ -2001,6 +2055,7 @@ static bool e2_sync(void) {
         e2_write_at(off, e2_gd_cache[g], 32);
         e2_gd_dirty[g] = false;
     }
+    e2_bmcache_flush();
     block_flush(e2.dev);
     spin_unlock(&e2_lock);
     return true;
@@ -2172,8 +2227,9 @@ static int e2_rename_locked(const char *oldpath, const char *newpath) {
     bool target = e2_dir_find(&nparent, nname, &tino, &tblk, &toff);
     if (target && tino == oino) return 0;
 
+    fs_node_t tnode;
+    memset(&tnode, 0, sizeof tnode);
     if (target) {
-        fs_node_t tnode;
         if (!e2_node_from_inode(tino, nname, &tnode)) return ABI_EIO;
         if (tnode.is_dir && !src.is_dir) return ABI_EISDIR;
         if (src.is_dir && !tnode.is_dir) return ABI_ENOTDIR;
@@ -2183,18 +2239,40 @@ static int e2_rename_locked(const char *oldpath, const char *newpath) {
             uint32_t cnt = 0;
             while (e2_iterate_locked(&tnode, cnt, &ent)) cnt++;
             if (cnt) return ABI_ENOTEMPTY;
+        }
+    }
+
+    if (src.is_dir) {
+        fs_node_t cur = nparent;
+        for (int depth = 0; depth < 64; depth++) {
+            if (cur.cluster == src.cluster) return ABI_EINVAL;
+            uint32_t up = 0;
+            if (!e2_dir_find(&cur, "..", &up, NULL, NULL)) break;
+            if (up == cur.cluster) break;
+            if (!e2_node_from_inode(up, "..", &cur)) break;
+        }
+    }
+
+    uint8_t ftype = EXT2_FT_REG;
+    if (src.is_dir) ftype = EXT2_FT_DIR;
+    else if (src.attr & FS_ATTR_SYMLINK) ftype = EXT2_FT_LNK;
+    else if (src.attr & FS_ATTR_FIFO) ftype = EXT2_FT_FIFO;
+
+    if (!e2_dir_add(&nparent, oino, ftype, nname))
+        return ABI_ENOSPC;
+
+    if (target) {
+        if (!e2_dir_remove(&nparent, tblk, toff)) return ABI_EIO;
+        if (tnode.is_dir) {
             e2_drop_link(tino);
             e2_dir_counts((tino - 1) / e2.inodes_per_group, -1);
             e2_bump_links(nparent.cluster, -1);
         } else {
             e2_drop_link(tino);
         }
-        if (!e2_dir_remove(&nparent, tblk, toff)) return ABI_EIO;
     }
 
     if (!e2_dir_remove(&oparent, oblk, ooff)) return ABI_EIO;
-    if (!e2_dir_add(&nparent, oino, src.is_dir ? EXT2_FT_DIR : EXT2_FT_REG, nname))
-        return ABI_ENOSPC;
 
     if (src.is_dir && oparent.cluster != nparent.cluster) {
         e2_bump_links(oparent.cluster, -1);

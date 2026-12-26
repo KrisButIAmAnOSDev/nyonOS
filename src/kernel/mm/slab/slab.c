@@ -9,14 +9,6 @@
 #include "arch/x86_64/cpu/cpu.h"
 #include "drivers/serial/serial.h"
 
-__attribute__((noinline, used)) static void slab_layout_pad(void) {
-    __asm__ volatile(
-        ".rept 1024\n\t"
-        "nop\n\t"
-        ".endr\n\t"
-    );
-}
-
 #define SLAB_MAG_SIZE 32
 #define SLAB_MAX_EMPTY 8
 

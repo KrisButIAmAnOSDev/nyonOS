@@ -220,13 +220,6 @@ static void pty_input_byte_locked(struct pty_pair *p, uint8_t c) {
         if (c == '\n') c = '\r';
     }
 
-    if (!(t->c_lflag & PTY_ICANON)) {
-        uint32_t before = p->m2s_count;
-        p->m2s_count += ring_push(p->m2s, p->m2s_head, p->m2s_count, &c, 1);
-        (void)before;
-        return;
-    }
-
     if (t->c_lflag & PTY_ISIG) {
         int sig = 0;
         if (c == t->c_cc[PTY_VINTR]) sig = ABI_SIGINT;
@@ -236,12 +229,22 @@ static void pty_input_byte_locked(struct pty_pair *p, uint8_t c) {
             p->canon_len = 0;
             if (p->fg_pgrp) task_kill_pgrp(p->fg_pgrp, sig);
             if (t->c_lflag & PTY_ECHO) {
-                const char *mark = (sig == ABI_SIGINT) ? "^C" : "^\\";
+                const char *mark = (sig == ABI_SIGINT) ? "^C" :
+                                   (sig == ABI_SIGQUIT) ? "^\\" : "^Z";
                 pty_echo_locked(p, (const uint8_t *)mark, 2);
-                pty_echo_locked(p, (const uint8_t *)"\n", 1);
+                if (t->c_lflag & PTY_ICANON)
+                    pty_echo_locked(p, (const uint8_t *)"\n", 1);
             }
             return;
         }
+    }
+
+    if (!(t->c_lflag & PTY_ICANON)) {
+        uint32_t before = p->m2s_count;
+        p->m2s_count += ring_push(p->m2s, p->m2s_head, p->m2s_count, &c, 1);
+        (void)before;
+        if (t->c_lflag & PTY_ECHO) pty_echo_locked(p, &c, 1);
+        return;
     }
 
     if (c == t->c_cc[PTY_VEOF]) {

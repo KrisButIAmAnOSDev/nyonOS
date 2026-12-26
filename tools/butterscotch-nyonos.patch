@@ -1,0 +1,46 @@
+--- a/Makefile
++++ b/Makefile
+@@ -193,10 +193,12 @@
+ else
+ ifdef DISABLE_LEGACY_GL
+ ifdef DISABLE_MODERN_GL
++ifdef DISABLE_SDL_RENDERER
+ $(error must enable at least 1 renderer)
+ endif
+ endif
+ endif
++endif
+ 
+ ifeq ($(AUDIO_BACKEND),miniaudio)
+ INCLUDES += $(INC)src/audio/miniaudio $(INC)vendor/miniaudio
+--- a/src/backends/sdl2.c
++++ b/src/backends/sdl2.c
+@@ -189,7 +189,7 @@
+ 
+ bool platformInit(int reqW, int reqH, const char *title, bool headless) {
+     // Init SDL
+-    if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER|SDL_INIT_GAMECONTROLLER)) {
++    if (SDL_Init(SDL_INIT_VIDEO|SDL_INIT_TIMER)) {
+         logError("Failed to initialize SDL\n");
+         return false;
+     }
+@@ -199,7 +199,7 @@
+     }
+ 
+     Uint32 flags = 0;
+-    if (gfx != SOFTWARE && gfx != SDL_HARDWARE)
++    if (gfx != SOFTWARE && gfx != SDL_SOFTWARE && gfx != SDL_HARDWARE)
+         flags |= SDL_WINDOW_OPENGL;
+     if (headless)
+         flags |= SDL_WINDOW_HIDDEN;
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -222,6 +222,8 @@
+     args->renderer = LEGACY_GL;
+ #elif defined(ENABLE_SW_RENDERER)
+     args->renderer = SOFTWARE;
++#elif defined(ENABLE_SDL_RENDERER)
++    args->renderer = SDL_SOFTWARE;
+ #else
+     args->renderer = NOOP;
+ #endif

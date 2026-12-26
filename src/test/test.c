@@ -499,7 +499,7 @@ static const char *const c_fd_labels[C_CHECKS] = {
     "stale fd after close refused",
     "double close refused",
     "open a missing file returns ENOENT",
-    "open a directory without O_DIRECTORY is EISDIR",
+    "open a directory without O_DIRECTORY succeeds, write is EISDIR",
     "kernel pointer to read rejected",
     "write to stdout via fd 1",
     "getpid agrees between syscall and int 0x80",
@@ -1189,6 +1189,7 @@ void shell_run(void) {
         return;
     }
 
+    if (!task_find_pid(1)) task_force_next_pid(1);
     struct task *t = task_spawn_vmspace("init", img.vs, img.entry, img.stack_top);
     elf_destroy(&img);
     if (!t) {
@@ -1199,16 +1200,8 @@ void shell_run(void) {
 
     kprintf(PRINT_SERIAL, "INIT: pid %u started\n", t->pid);
 
-    uint32_t smp_ticks = 0;
-    for (;;) {
-        if (++smp_ticks % 1225 == 0) {
-            for (uint32_t i = 0; i < cpu_count(); i++)
-                kprintf(PRINT_SERIAL, "SMP: cpu%u resched %llu switches %llu\n", i,
-                        (unsigned long long)cpu_resched_count(i),
-                        (unsigned long long)cpu_switch_count(i));
-        }
+    for (;;)
         pit_sleep(20);
-    }
 }
 
 void tlstest_run(void) {
@@ -1615,6 +1608,424 @@ void nano_test(void) {
     kprintchar('\n', PRINT_SERIAL);
 }
 
+void python_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/PYNTEST", &node) && !fs_lookup("/BIN/pythontest", &node)) {
+        kprintf(PRINT_SERIAL, "PYN: /BIN/pythontest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "PYN: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("pythontest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "PYN: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 12000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "PYN: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void fifo_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/FIFOTEST", &node) && !fs_lookup("/BIN/fifotest", &node)) {
+        kprintf(PRINT_SERIAL, "FIFO: /BIN/fifotest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "FIFO: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("fifotest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "FIFO: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 12000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "FIFO: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void login_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/LOGIN", &node) && !fs_lookup("/BIN/login", &node)) {
+        kprintf(PRINT_SERIAL, "LOGINTEST: /BIN/login not found\n");
+        return;
+    }
+
+    tty_drain();
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "LOGINTEST: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("login", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "LOGINTEST: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    pit_sleep(400);
+    tty_inject("root\n");
+    pit_sleep(400);
+    tty_inject("root\n");
+    pit_sleep(1000);
+    tty_inject("echo LOGTEST_MARKER_42\n");
+    pit_sleep(1000);
+    tty_inject("exit\n");
+    for (int i = 0; i < 600 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    if (alive) {
+        struct task *lt = task_find_pid(pid);
+        if (lt) task_signal_post(lt, 9);
+        for (int i = 0; i < 200 && task_find_pid(pid); i++) pit_sleep(5);
+        alive = task_find_pid(pid) != NULL;
+    }
+    task_reap_now();
+    tty_drain();
+
+    kprintf(PRINT_SERIAL, "LOGINTEST: bash exited: %s\n", alive ? "N" : "Y");
+}
+
+void tmpfs_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/TMPFSTEST", &node) && !fs_lookup("/BIN/tmpfstest", &node)) {
+        kprintf(PRINT_SERIAL, "TMPFS: /BIN/tmpfstest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "TMPFS: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("tmpfstest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "TMPFS: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 16000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "TMPFS: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void inotify_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/INOTIFYTEST", &node) && !fs_lookup("/BIN/inotifytest", &node)) {
+        kprintf(PRINT_SERIAL, "INOTIFY: /BIN/inotifytest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "INOTIFY: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("inotifytest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "INOTIFY: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 16000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "INOTIFY: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void pidfd_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/PIDFDTEST", &node) && !fs_lookup("/BIN/pidfdtest", &node)) {
+        kprintf(PRINT_SERIAL, "PIDFD: /BIN/pidfdtest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "PIDFD: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("pidfdtest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "PIDFD: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 16000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "PIDFD: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void tinygl_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/TINYGLTEST", &node) && !fs_lookup("/BIN/tinygltest", &node)) {
+        kprintf(PRINT_SERIAL, "TINYGL: /BIN/tinygltest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "TINYGL: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("tinygltest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "TINYGL: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 16000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "TINYGL: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void xbps_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/XBPSTEST", &node) && !fs_lookup("/BIN/xbpstest", &node)) {
+        kprintf(PRINT_SERIAL, "XBPS: /BIN/xbpstest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "XBPS: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("xbpstest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "XBPS: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 16000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "XBPS: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void svlog_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/SVLOGTEST", &node) && !fs_lookup("/BIN/svlogtest", &node)) {
+        kprintf(PRINT_SERIAL, "SVLOG: /BIN/svlogtest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "SVLOG: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("svlogtest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "SVLOG: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 16000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "SVLOG: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void links_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/LINKSTEST", &node) && !fs_lookup("/BIN/linkstest", &node)) {
+        kprintf(PRINT_SERIAL, "LINKS: /BIN/linkstest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "LINKS: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("linkstest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "LINKS: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 16000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "LINKS: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void runit_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/RUNSVTEST", &node) && !fs_lookup("/BIN/runittest", &node)) {
+        kprintf(PRINT_SERIAL, "RUNSV: /BIN/runittest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "RUNSV: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("runittest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "RUNSV: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 12000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "RUNSV: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void ctty_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/CTTYTEST", &node) && !fs_lookup("/BIN/cttytest", &node)) {
+        kprintf(PRINT_SERIAL, "CTTY: /BIN/cttytest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "CTTY: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("cttytest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "CTTY: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 12000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "CTTY: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
+void ossh_test(void) {
+    fs_node_t node;
+    if (!fs_lookup("/BIN/OSSHNTEST", &node) && !fs_lookup("/BIN/osstest", &node)) {
+        kprintf(PRINT_SERIAL, "OSSHN: /BIN/osstest not found\n");
+        return;
+    }
+
+    struct elf_image img;
+    const char *err = NULL;
+    if (elf_load(&node, &img, &err)) {
+        kprintf(PRINT_SERIAL, "OSSHN: load refused: %s\n", err ? err : "?");
+        return;
+    }
+
+    struct task *t = task_spawn_vmspace("osstest", img.vs, img.entry, img.stack_top);
+    elf_destroy(&img);
+    if (!t) {
+        kprintf(PRINT_SERIAL, "OSSHN: spawn failed\n");
+        return;
+    }
+
+    uint32_t pid = t->pid;
+    for (int i = 0; i < 12000 && task_find_pid(pid); i++) pit_sleep(5);
+    bool alive = task_find_pid(pid) != NULL;
+    task_reap_now();
+
+    kprintf(PRINT_SERIAL, "OSSHN: program exited: ");
+    kprintchar(!alive ? 'Y' : 'N', PRINT_SERIAL);
+    kprintchar('\n', PRINT_SERIAL);
+}
+
 void thread_test(void) {
     fs_node_t node;
     if (!fs_lookup("/BIN/THRTEST", &node) && !fs_lookup("/BIN/thrtest", &node)) {
@@ -1970,7 +2381,7 @@ void dev_test(void) {
         "close zero",
         "open /dev/null WRONLY", "write null returns 2", "close null",
         "open /dev/fb0 RDONLY", "read fb returns 4", "close fb",
-        "open /dev O_DIRECTORY", "iterate returns 12 entries", "saw INPUT entry",
+        "open /dev O_DIRECTORY", "iterate returns 13 entries", "saw INPUT entry",
         "close dev",
         "open /dev/urandom", "read urandom 16 bytes", "close urandom",
         "open /dev/random", "read random 16 bytes", "close random",

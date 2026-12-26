@@ -8,6 +8,7 @@
 #include "kernel/uaccess/uaccess.h"
 #include "kernel/crypto/crypto.h"
 #include "kernel/fs/fs.h"
+#include "kernel/multitask/task.h"
 #include "abi/abi.h"
 
 #define VM_LOAD_BASE   0x0000000040000000ULL
@@ -198,6 +199,10 @@ static int elf_map_ldso(const char *ipath, struct vmspace *vs, uint64_t *out_ent
 
     uint64_t bias = LDSO_BASE - min_vaddr;
 
+    uint8_t *win = (uint8_t *)kmalloc(64 * 1024);
+    uint64_t win_off = 0;
+    uint32_t win_len = 0;
+
     for (size_t i = 0; i < phnum; i++) {
         if (ph[i].type != ELF_PT_LOAD || ph[i].memsz == 0) continue;
 
@@ -211,7 +216,7 @@ static int elf_map_ldso(const char *ipath, struct vmspace *vs, uint64_t *out_ent
             pmm_set_tag(PMM_TAG_ELF);
             bool ok = pmm_alloc(&phys, 1);
             pmm_set_tag(PMM_TAG_NONE);
-            if (!ok) { kfree(ph); return ELF_ETOOLARGE; }
+            if (!ok) { if (win) kfree(win); kfree(ph); return ELF_ETOOLARGE; }
 
             uint8_t *page = (uint8_t *)(vmm_hhdm_offset + phys);
             memset(page, 0, PAGE_SIZE);
@@ -227,26 +232,49 @@ static int elf_map_ldso(const char *ipath, struct vmspace *vs, uint64_t *out_ent
                 uint32_t want = (uint32_t)(ph[i].filesz - skip);
                 size_t room = PAGE_SIZE - (size_t)(read_from - va);
                 if (want > room) want = (uint32_t)room;
-                if (want && !fs_node_read(&node, (uint32_t)(ph[i].offset + skip),
-                                          page + (read_from - va), want)) {
-                    pmm_free(phys, 1);
-                    kfree(ph);
-                    return ELF_EOFFSET;
+                if (want) {
+                    uint64_t fileoff = ph[i].offset + skip;
+                    bool okread;
+                    if (win && fileoff + want <= win_off + win_len) {
+                        memcpy(page + (read_from - va), win + (fileoff - win_off), want);
+                        okread = true;
+                    } else if (win) {
+                        win_off = fileoff & ~(uint64_t)(64 * 1024 - 1);
+                        uint64_t seg_end = ph[i].offset + ph[i].filesz;
+                        uint64_t avail = seg_end > win_off ? seg_end - win_off : 0;
+                        win_len = avail > 64 * 1024 ? 64 * 1024 : (uint32_t)avail;
+                        okread = win_len == 0 ||
+                                 fs_node_read(&node, (uint32_t)win_off, win, win_len);
+                        if (okread)
+                            memcpy(page + (read_from - va), win + (fileoff - win_off), want);
+                    } else {
+                        okread = fs_node_read(&node, (uint32_t)fileoff,
+                                              page + (read_from - va), want);
+                    }
+                    if (!okread) {
+                        pmm_free(phys, 1);
+                        if (win) kfree(win);
+                        kfree(ph);
+                        return ELF_EOFFSET;
+                    }
                 }
             }
 
             if (!vm_commit(vs, va, phys, 1, prot, true)) {
                 pmm_free(phys, 1);
+                if (win) kfree(win);
                 kfree(ph);
                 return ELF_ETOOLARGE;
             }
         }
 
         if (vm_region_add(vs, start, end, prot, VM_BACKING_ANON) != 0) {
+            if (win) kfree(win);
             kfree(ph); return ELF_ETOOLARGE;
         }
     }
 
+    if (win) kfree(win);
     kfree(ph);
     *out_entry = bias + entry;
     *out_base = bias;
@@ -410,6 +438,10 @@ static int elf_load_core(const fs_node *file, struct elf_image *out, const char 
     int result = 0;
     uint64_t argc_out = 0, argv_out = 0, auxv_out = 0;
 
+    uint8_t *seg_win = (uint8_t *)kmalloc(64 * 1024);
+    uint64_t seg_win_off = 0;
+    uint32_t seg_win_len = 0;
+
     for (size_t i = 0; i < phnum && result == 0; i++) {
         if (ph[i].type != ELF_PT_LOAD || ph[i].memsz == 0) continue;
 
@@ -451,11 +483,30 @@ static int elf_load_core(const fs_node *file, struct elf_image *out, const char 
                 uint32_t want = (uint32_t)(ph[i].filesz - skip);
                 size_t room = PAGE_SIZE - (size_t)(read_from - va);
                 if (want > room) want = (uint32_t)room;
-                if (want && !fs_node_read(file, (uint32_t)(ph[i].offset + skip), page + (read_from - va), want)) {
-                    if (!(existing & PAGE_PRESENT)) pmm_free(phys, 1);
-                    if (err) *err = "segment read failed";
-                    result = ELF_EOFFSET;
-                    break;
+                if (want) {
+                    uint64_t fileoff = ph[i].offset + skip;
+                    bool okread;
+                    if (seg_win && fileoff + want <= seg_win_off + seg_win_len) {
+                        memcpy(page + (read_from - va), seg_win + (fileoff - seg_win_off), want);
+                        okread = true;
+                    } else if (seg_win) {
+                        seg_win_off = fileoff & ~(uint64_t)(64 * 1024 - 1);
+                        uint64_t seg_end = ph[i].offset + ph[i].filesz;
+                        uint64_t avail = seg_end > seg_win_off ? seg_end - seg_win_off : 0;
+                        seg_win_len = avail > 64 * 1024 ? 64 * 1024 : (uint32_t)avail;
+                        okread = seg_win_len == 0 ||
+                                 fs_node_read(file, (uint32_t)seg_win_off, seg_win, seg_win_len);
+                        if (okread)
+                            memcpy(page + (read_from - va), seg_win + (fileoff - seg_win_off), want);
+                    } else {
+                        okread = fs_node_read(file, (uint32_t)fileoff, page + (read_from - va), want);
+                    }
+                    if (!okread) {
+                        if (!(existing & PAGE_PRESENT)) pmm_free(phys, 1);
+                        if (err) *err = "segment read failed";
+                        result = ELF_EOFFSET;
+                        break;
+                    }
                 }
             }
 
@@ -467,6 +518,8 @@ static int elf_load_core(const fs_node *file, struct elf_image *out, const char 
             }
         }
     }
+
+    if (seg_win) kfree(seg_win);
 
     size_t run = 0;
     uint8_t run_prot = 0;
@@ -518,7 +571,7 @@ static int elf_load_core(const fs_node *file, struct elf_image *out, const char 
 
     uint64_t sp = vs->stack_top - 16;
 
-    struct vm_auxv aux[8];
+    struct vm_auxv aux[16];
     size_t auxc = 0;
     #define VM_AUXV_LO 0x0000000080000000ULL
     #define VM_AUXV_HI 0x0000000080100000ULL
@@ -539,6 +592,20 @@ static int elf_load_core(const fs_node *file, struct elf_image *out, const char 
     aux[auxc].type = ABI_AT_PHNUM;  aux[auxc].value = phnum;     auxc++;
     aux[auxc].type = ABI_AT_PAGESZ; aux[auxc].value = PAGE_SIZE; auxc++;
     aux[auxc].type = ABI_AT_ENTRY;  aux[auxc].value = entry + load_bias; auxc++;
+    {
+        struct task *t = task_current();
+        uint32_t uid = t ? t->uid : 0;
+        uint32_t euid = t ? t->euid : 0;
+        uint32_t gid = t ? t->gid : 0;
+        uint32_t egid = t ? t->egid : 0;
+        aux[auxc].type = ABI_AT_UID;   aux[auxc].value = uid;  auxc++;
+        aux[auxc].type = ABI_AT_EUID;  aux[auxc].value = euid; auxc++;
+        aux[auxc].type = ABI_AT_GID;   aux[auxc].value = gid;  auxc++;
+        aux[auxc].type = ABI_AT_EGID;  aux[auxc].value = egid; auxc++;
+        aux[auxc].type = ABI_AT_SECURE;
+        aux[auxc].value = (euid != uid || egid != gid) ? 1 : 0;
+        auxc++;
+    }
     if (has_interp) {
         aux[auxc].type = ABI_AT_BASE;  aux[auxc].value = ldso_base; auxc++;
     }

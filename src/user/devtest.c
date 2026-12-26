@@ -68,7 +68,7 @@ int main(void) {
             entries++;
             if (de.name[0] == 'I' || de.name[0] == 'i') found_input = 1;
         }
-        ck(entries, 12);
+        ck(entries, 13);
         ck_true(found_input);
         ck(sys_close((int)fd), 0);
     }

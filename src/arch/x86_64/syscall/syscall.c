@@ -17,17 +17,21 @@
 #include "kernel/fd/memfd.h"
 #include "kernel/fd/timerfd.h"
 #include "kernel/fd/signalfd.h"
+#include "kernel/fd/inotify.h"
+#include "kernel/fd/pidfd.h"
 #include "kernel/fd/epoll.h"
 #include "kernel/pipe/pipe.h"
 #include "kernel/fs/fs.h"
 #include "kernel/vfs/vfs.h"
 #include "kernel/mm/vmm/vmspace.h"
+#include "kernel/mm/pmm/pmm.h"
 #include "graphics/video/video.h"
 #include "arch/x86_64/pit/pit.h"
 #include "arch/x86_64/rtc/rtc.h"
 #include "arch/x86_64/syscall/syscall_msr.h"
 #include "kernel/net/socket.h"
 #include "kernel/net/net.h"
+#include "arch/x86_64/acpi/acpi.h"
 
 extern void isr_stub_syscall(void);
 
@@ -41,36 +45,41 @@ static bool in_user(void) {
     return t && t->pml4 != NULL;
 }
 
+static bool path_append(char *out, size_t *n_io, size_t max, size_t floor, const char *p) {
+    size_t n = *n_io;
+    while (*p) {
+        while (*p == '/') p++;
+        const char *st = p;
+        while (*p && *p != '/') p++;
+        size_t l = (size_t)(p - st);
+        if (!l) break;
+        if (l == 1 && st[0] == '.') continue;
+        if (l == 2 && st[0] == '.' && st[1] == '.') {
+            while (n > floor && out[n - 1] != '/') n--;
+            if (n > floor) n--;
+            continue;
+        }
+        if (n + l + 2 >= max) return false;
+        if (n > 1) out[n++] = '/';
+        for (size_t k = 0; k < l; k++) out[n++] = st[k];
+    }
+    *n_io = n;
+    return true;
+}
+
 static size_t path_join(struct task *t, const char *in, char *out, size_t max) {
     if (!t || !in || !out || max < 2) return 0;
 
     size_t n = 0;
     out[n++] = '/';
 
-    const char *parts[2];
-    parts[0] = (in[0] == '/') ? NULL : t->cwd;
-    parts[1] = in;
-
-    for (int i = 0; i < 2; i++) {
-        if (!parts[i]) continue;
-        const char *p = parts[i];
-        while (*p) {
-            while (*p == '/') p++;
-            const char *st = p;
-            while (*p && *p != '/') p++;
-            size_t l = (size_t)(p - st);
-            if (!l) break;
-            if (l == 1 && st[0] == '.') continue;
-            if (l == 2 && st[0] == '.' && st[1] == '.') {
-                while (n > 1 && out[n - 1] != '/') n--;
-                if (n > 1) n--;
-                continue;
-            }
-            if (n + l + 2 >= max) return 0;
-            if (n > 1) out[n++] = '/';
-            for (size_t k = 0; k < l; k++) out[n++] = st[k];
-        }
+    size_t floor = 1;
+    if (t->rootdir[0] && !(t->rootdir[0] == '/' && !t->rootdir[1])) {
+        if (!path_append(out, &n, max, 1, t->rootdir)) return 0;
+        floor = n;
     }
+    if (in[0] != '/' && !path_append(out, &n, max, floor, t->cwd)) return 0;
+    if (!path_append(out, &n, max, floor, in)) return 0;
 
     out[n] = 0;
     return n;
@@ -97,6 +106,29 @@ static int may_modify_parent(struct task *t, const char *path, int want) {
     fs_node_t dir;
     if (!fs_lookup(parent, &dir)) return SYS_ENOENT;
     return vfs_permission(&dir, want, t);
+}
+
+static bool sticky_denied(struct task *t, const char *path) {
+    if (!t || t->euid == 0) return false;
+    char parent[256];
+    size_t n = strlen(path);
+    while (n > 1 && path[n - 1] == '/') n--;
+    size_t slash = n;
+    while (slash > 0 && path[slash - 1] != '/') slash--;
+    if (slash <= 1) {
+        parent[0] = '/';
+        parent[1] = 0;
+    } else {
+        size_t plen = slash - 1;
+        if (plen >= sizeof parent) return true;
+        memcpy(parent, path, plen);
+        parent[plen] = 0;
+    }
+    fs_node_t dir, target;
+    if (!fs_lookup(parent, &dir)) return true;
+    if (!(dir.mode & 01000)) return false;
+    if (!fs_lookup(path, &target)) return true;
+    return t->euid != dir.uid && t->euid != target.uid;
 }
 
 static int may_write_node(struct task *t, const char *path) {
@@ -126,6 +158,10 @@ static int64_t sys_console_write(unsigned dest, unsigned attr, uintptr_t buf, un
     kprintf_output_lock();
     for (uint64_t i = 0; i < len; i++) {
         kprintchar(src[i], dest);
+    }
+    {
+        extern void serial_flush(void);
+        if (dest != PRINT_SCREEN) serial_flush();
     }
     if (dest != PRINT_SERIAL) kprintf_flush_locked();
     kprintf_output_unlock();
@@ -443,6 +479,7 @@ static int64_t sys_execve(uintptr_t path, uintptr_t uargv, uintptr_t uenvp) {
         return SYS_EINVAL;
     }
 
+    task_set_comm(t, argv[0] ? argv[0] : kpath);
     exec_free_vec(argv);
     exec_free_vec(envp);
     task_set_exe_path(t, kpath);
@@ -538,30 +575,19 @@ static int copy_path(const char *up, char *out, size_t out_max) {
 
 #define NYONOS_AT_FDCWD (-100)
 
-static bool path_join_base(const char *base, const char *in, char *out, size_t max) {
+static size_t root_floor(struct task *t, const char *real) {
+    size_t rl = 0;
+    while (t->rootdir[rl]) rl++;
+    if (rl <= 1) return 1;
+    return strncmp(real, t->rootdir, rl) == 0 ? rl : 1;
+}
+
+static bool path_join_base(const char *base, const char *in, char *out, size_t max, size_t floor) {
     if (!base || !in || !out || max < 2) return false;
     size_t n = 0;
     out[n++] = '/';
-    const char *parts[2] = { base, in };
-    for (int i = 0; i < 2; i++) {
-        const char *p = parts[i];
-        while (*p) {
-            while (*p == '/') p++;
-            const char *st = p;
-            while (*p && *p != '/') p++;
-            size_t l = (size_t)(p - st);
-            if (!l) break;
-            if (l == 1 && st[0] == '.') continue;
-            if (l == 2 && st[0] == '.' && st[1] == '.') {
-                while (n > 1 && out[n - 1] != '/') n--;
-                if (n > 1) n--;
-                continue;
-            }
-            if (n + l + 2 >= max) return false;
-            if (n > 1) out[n++] = '/';
-            for (size_t k = 0; k < l; k++) out[n++] = st[k];
-        }
-    }
+    if (!path_append(out, &n, max, 1, base)) return false;
+    if (!path_append(out, &n, max, floor, in)) return false;
     out[n] = 0;
     return true;
 }
@@ -583,7 +609,7 @@ static int copy_path_at(int dirfd, uintptr_t up, char *out, size_t out_max) {
     if (o->type != KOBJ_FILE || !o->ops) { fd_put(o); return ABI_ENOTDIR; }
     struct file *f = (struct file *)o;
     if (!f->node || !f->node->is_dir) { fd_put(o); return ABI_ENOTDIR; }
-    bool ok = path_join_base(f->path, raw, out, out_max);
+    bool ok = path_join_base(f->path, raw, out, out_max, root_floor(t, f->path));
     fd_put(o);
     return ok ? 0 : ABI_ENAMETOOLONG;
 }
@@ -608,8 +634,12 @@ static int copy_path_resolved(uintptr_t up, char *out, size_t out_max) {
         if ((size_t)r >= sizeof target) return ABI_ENAMETOOLONG;
         target[r] = 0;
         if (target[0] == '/') {
-            if (strlen(target) >= out_max) return ABI_ENAMETOOLONG;
-            strcpy(out, target);
+            char joined[FS_PATH_MAX];
+            const char *base = t->rootdir[0] ? t->rootdir : "/";
+            if (!path_join_base(base, target, joined, sizeof joined, root_floor(t, base)))
+                return ABI_ENAMETOOLONG;
+            if (strlen(joined) >= out_max) return ABI_ENAMETOOLONG;
+            strcpy(out, joined);
         } else {
             char dir[FS_PATH_MAX];
             strncpy(dir, out, sizeof dir - 1);
@@ -618,11 +648,25 @@ static int copy_path_resolved(uintptr_t up, char *out, size_t out_max) {
             if (slash) slash[1] = 0; else dir[0] = 0;
             char joined[FS_PATH_MAX];
             snprintf(joined, sizeof joined, "%s%s", dir, target);
-            if (strlen(joined) >= out_max) return ABI_ENAMETOOLONG;
-            strcpy(out, joined);
+            char norm[FS_PATH_MAX];
+            if (!path_join_base("/", joined, norm, sizeof norm, root_floor(t, joined)))
+                return ABI_ENAMETOOLONG;
+            if (strlen(norm) >= out_max) return ABI_ENAMETOOLONG;
+            strcpy(out, norm);
         }
     }
     return ABI_ELOOP;
+}
+
+static void cwd_set_virtual(struct task *t, const char *real) {
+    size_t rl = 0;
+    while (t->rootdir[rl]) rl++;
+    const char *virt = real;
+    if (rl > 1 && strncmp(real, t->rootdir, rl) == 0) virt = real + rl;
+    if (!virt[0]) virt = "/";
+    size_t n = 0;
+    while (virt[n] && n + 1 < sizeof t->cwd) { t->cwd[n] = virt[n]; n++; }
+    t->cwd[n] = 0;
 }
 
 static int64_t sys_chdir(uintptr_t path) {
@@ -637,9 +681,46 @@ static int64_t sys_chdir(uintptr_t path) {
     if (!fs_lookup(kpath, &node)) return SYS_ENOENT;
     if (!node.is_dir) return SYS_ENOTDIR;
 
+    cwd_set_virtual(t, kpath);
+    return 0;
+}
+
+static int64_t sys_fchdir(int fd) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_FILE, 0);
+    if (!o) return SYS_EBADF;
+    struct file *f = (struct file *)o;
+    bool is_dir = f->node && f->node->is_dir;
+    char real[1024];
+    if (is_dir) {
+        size_t n = 0;
+        while (f->path[n] && n + 1 < sizeof real) { real[n] = f->path[n]; n++; }
+        real[n] = 0;
+    }
+    fd_put(o);
+    if (!is_dir) return SYS_ENOTDIR;
+    cwd_set_virtual(t, real);
+    return 0;
+}
+
+static int64_t sys_chroot(uintptr_t path) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (t->euid != 0) return SYS_EPERM;
+
+    char kpath[256];
+    int cp_err = copy_path_resolved(path, kpath, sizeof kpath);
+    if (cp_err < 0) return cp_err;
+
+    fs_node_t node;
+    if (!fs_lookup(kpath, &node)) return SYS_ENOENT;
+    if (!node.is_dir) return SYS_ENOTDIR;
+
     size_t n = 0;
-    while (kpath[n]) n++;
-    for (size_t i = 0; i <= n; i++) t->cwd[i] = kpath[i];
+    while (kpath[n]) { t->rootdir[n] = kpath[n]; n++; }
+    t->rootdir[n] = 0;
     return 0;
 }
 
@@ -655,14 +736,20 @@ static int64_t sys_getcwd(uintptr_t buf, uint64_t size) {
     return (int64_t)n;
 }
 
+static int64_t mkdir_common(const char *kpath) {
+    fs_node_t node;
+    if (fs_lookup(kpath, &node)) return ABI_EEXIST;
+    int pr = may_modify_parent(task_current(), kpath, 3);
+    if (pr) return pr;
+    return (int64_t)fs_mkdir(kpath, NULL);
+}
+
 static int64_t sys_mkdir(uintptr_t path, unsigned mode) {
     (void)mode;
     char kpath[256];
     int cp_err = copy_path_resolved(path, kpath, sizeof kpath);
     if (cp_err < 0) return cp_err;
-    int pr = may_modify_parent(task_current(), kpath, 3);
-    if (pr) return pr;
-    return (int64_t)fs_mkdir(kpath, NULL);
+    return mkdir_common(kpath);
 }
 
 static int64_t sys_mkdirat(int dirfd, uintptr_t path, unsigned mode) {
@@ -670,9 +757,7 @@ static int64_t sys_mkdirat(int dirfd, uintptr_t path, unsigned mode) {
     char kpath[256];
     int cp_err = copy_path_at(dirfd, path, kpath, sizeof kpath);
     if (cp_err < 0) return cp_err;
-    int pr = may_modify_parent(task_current(), kpath, 3);
-    if (pr) return pr;
-    return (int64_t)fs_mkdir(kpath, NULL);
+    return mkdir_common(kpath);
 }
 
 static int64_t sys_unlinkat(int dirfd, uintptr_t path, int flags) {
@@ -681,8 +766,40 @@ static int64_t sys_unlinkat(int dirfd, uintptr_t path, int flags) {
     if (cp_err < 0) return cp_err;
     int pr = may_modify_parent(task_current(), kpath, 3);
     if (pr) return pr;
+    if (sticky_denied(task_current(), kpath)) return SYS_EPERM;
     if (flags & 0x200) return (int64_t)fs_rmdir(kpath);
-    return (int64_t)fs_unlink(kpath);
+    fs_node_t node;
+    bool fifo = fs_lookup(kpath, &node) && (node.attr & FS_ATTR_FIFO);
+    uint64_t key = fifo ? fifo_node_key(node.dev_id, node.cache_key) : 0;
+    int r = fs_unlink(kpath);
+    if (r == 0 && key) fifo_unlink_key(key);
+    return (int64_t)r;
+}
+
+static int64_t sys_mknod(uintptr_t path, unsigned mode, unsigned dev) {
+    (void)dev;
+    char kpath[256];
+    int cp_err = copy_path_resolved(path, kpath, sizeof kpath);
+    if (cp_err < 0) return cp_err;
+    struct task *t = task_current();
+    int pr = may_modify_parent(t, kpath, 3);
+    if (pr) return pr;
+
+    uint32_t type = mode & 0xF000u;
+    if (type == 0x1000u) {
+        fs_node_t node;
+        int r = fs_mkfifo(kpath, &node, mode & 07777u,
+                          t ? t->euid : 0, t ? t->egid : 0);
+        if (r) return r;
+        uint64_t key = fifo_node_key(node.dev_id, node.cache_key);
+        if (key && fifo_register(key)) return SYS_ENOMEM;
+        return 0;
+    }
+    if (!type || type == 0x8000u) {
+        return (int64_t)fs_create(kpath, NULL, mode & 07777u,
+                                  t ? t->euid : 0, t ? t->egid : 0);
+    }
+    return SYS_EINVAL;
 }
 
 static int64_t sys_rmdir(uintptr_t path) {
@@ -691,6 +808,7 @@ static int64_t sys_rmdir(uintptr_t path) {
     if (cp_err < 0) return cp_err;
     int pr = may_modify_parent(task_current(), kpath, 3);
     if (pr) return pr;
+    if (sticky_denied(task_current(), kpath)) return SYS_EPERM;
     return (int64_t)fs_rmdir(kpath);
 }
 
@@ -953,10 +1071,54 @@ static int64_t sys_open3(uintptr_t path, int flags, unsigned mode) {
     return sys_open_impl(path, flags, mode);
 }
 
+static int64_t sys_openat(int dirfd, uintptr_t path, uint32_t flags, unsigned mode) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (!path) return SYS_EFAULT;
+
+    char kpath[256];
+    int cp_err = copy_path_at(dirfd, path, kpath, sizeof kpath);
+    if (cp_err < 0) return cp_err;
+
+    int fd = fd_open(t, kpath, flags, mode);
+    return (uint64_t)(int64_t)fd;
+}
+
 static int64_t sys_close(int fd) {
     struct task *t = task_current();
     if (!t) return SYS_ENOSYS;
     return (uint64_t)(int64_t)fd_close(t, (int)fd);
+}
+
+static int64_t sys_copy_file_range(int fd_in, uintptr_t off_in_ptr,
+                                   int fd_out, uintptr_t off_out_ptr,
+                                   uint32_t len, uint32_t flags) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (flags) return SYS_EINVAL;
+
+    int64_t off_in = -1, off_out = -1;
+    if (off_in_ptr) {
+        if (!copyin(&off_in, (const void *)off_in_ptr, sizeof off_in))
+            return SYS_EFAULT;
+        if (off_in < 0) return SYS_EINVAL;
+    }
+    if (off_out_ptr) {
+        if (!copyin(&off_out, (const void *)off_out_ptr, sizeof off_out))
+            return SYS_EFAULT;
+        if (off_out < 0) return SYS_EINVAL;
+    }
+
+    int64_t *pin = off_in_ptr ? &off_in : NULL;
+    int64_t *pout = off_out_ptr ? &off_out : NULL;
+    int64_t r = fd_copy_file_range(t, fd_in, pin, fd_out, pout, len);
+    if (r > 0) {
+        if (off_in_ptr && !copyout((void *)off_in_ptr, &off_in, sizeof off_in))
+            return SYS_EFAULT;
+        if (off_out_ptr && !copyout((void *)off_out_ptr, &off_out, sizeof off_out))
+            return SYS_EFAULT;
+    }
+    return r;
 }
 
 static int64_t sys_read(int fd, uintptr_t buf, unsigned len) {
@@ -1046,7 +1208,11 @@ static void fill_stat(struct sys_stat *out, const fs_node_t *n) {
         out->uid = 0;
         out->gid = 0;
     }
-    out->pad = (n->attr & FS_ATTR_SYMLINK) ? 1u : 0u;
+    out->pad = ((n->attr & FS_ATTR_SYMLINK) ? 1u : 0u) |
+               ((n->attr & FS_ATTR_FIFO) ? 2u : 0u);
+    out->atime = n->atime;
+    out->mtime = n->mtime;
+    out->ctime = n->ctime;
     for (unsigned i = 0; i < SYS_MAX_NAME; i++) out->name[i] = (i < FS_MAX_NAME) ? n->name[i] : 0;
 }
 
@@ -1179,11 +1345,8 @@ static int64_t sys_mmap_anon(uint64_t addr, uint64_t len, unsigned prot, unsigne
     if (flags & ABI_MMAP_FIXED) {
         if (addr & (PAGE_SIZE - 1)) { preempt_enable(); return SYS_EINVAL; }
         base = addr;
-        struct vm_region *oldr = vm_region_find(t->vs, base);
-        if (oldr) {
-            vm_free_range(t->vs, oldr->start, oldr->end);
-            vm_region_remove(t->vs, oldr->start, oldr->end);
-        }
+        vm_free_range(t->vs, base, base + bytes);
+        vm_region_remove_range(t->vs, base, base + bytes);
     } else if (!vm_find_free(t->vs, SYS_MMAP_LO, SYS_MMAP_HI, bytes, &base)) {
         preempt_enable();
         return SYS_ENOMEM;
@@ -1410,11 +1573,8 @@ static int64_t sys_mmap_file(uint64_t addr, uint64_t len, unsigned prot, unsigne
             return SYS_EINVAL;
         }
         base = addr;
-        struct vm_region *oldr = vm_region_find(t->vs, base);
-        if (oldr) {
-            vm_free_range(t->vs, oldr->start, oldr->end);
-            vm_region_remove(t->vs, oldr->start, oldr->end);
-        }
+        vm_free_range(t->vs, base, base + pages * PAGE_SIZE);
+        vm_region_remove_range(t->vs, base, base + pages * PAGE_SIZE);
     } else if (!vm_find_free(t->vs, SYS_MMAP_LO, SYS_MMAP_HI, pages * PAGE_SIZE, &base)) {
         preempt_enable();
         for (size_t j = 0; j < pages; j++)
@@ -1733,15 +1893,18 @@ static int64_t sys_fb_map(uintptr_t out_ptr) {
     return 0;
 }
 
+static uint64_t clock_ns_now(void) {
+    if (hpet_available()) return hpet_nanoseconds();
+    uint32_t hz = pit_frequency();
+    if (!hz) return 0;
+    return (uint64_t)pit_get_ticks() * 1000000000ULL / hz;
+}
+
 static int64_t sys_clock_gettime(unsigned clk, uintptr_t ts) {
     if (!ts) return SYS_EFAULT;
 
-    uint64_t ticks = pit_get_ticks();
-    uint32_t hz = pit_frequency();
     struct sys_timespec out;
-    uint64_t ns = hpet_available()
-        ? hpet_nanoseconds()
-        : (uint64_t)ticks * 1000000000ULL / hz;
+    uint64_t ns = clock_ns_now();
 
     if (clk == ABI_CLOCK_MONOTONIC) {
         out.sec = (int64_t)(ns / 1000000000ULL);
@@ -1763,10 +1926,8 @@ static int64_t sys_clock_gettime(unsigned clk, uintptr_t ts) {
 }
 
 static void *futex_key(struct task *t, uintptr_t addr) {
-    uint64_t pte = vmm_query_in(t->pml4, addr & ~(uint64_t)(PAGE_SIZE - 1));
-    paddr_t phys = pte & VMM_PT_ADDR_MASK;
-    if (!(pte & PAGE_PRESENT) || !phys) return (void *)addr;
-    return (void *)(0xF000000000000000ULL | phys | (addr & (PAGE_SIZE - 1)));
+    (void)t;
+    return (void *)(addr & ~(uintptr_t)0x3);
 }
 
 static int64_t sys_futex(uintptr_t addr, unsigned op, uint32_t val, uintptr_t ts) {
@@ -1788,8 +1949,7 @@ static int64_t sys_futex(uintptr_t addr, unsigned op, uint32_t val, uintptr_t ts
         return task_futex_wait(key, addr, val, deadline);
     }
     if (op == SYS_FUTEX_WAKE) {
-        task_wake_chan_n(key, val);
-        return 0;
+        return (int64_t)task_wake_chan_n(key, val);
     }
     return SYS_EINVAL;
 }
@@ -1918,6 +2078,181 @@ static bool parse_sockaddr(const void *uaddr, uint32_t alen, uint32_t *ip, uint1
 static int64_t sys_socket(int domain, int type, int protocol) {
     if (!in_user()) return SYS_EINVAL;
     return net_socket_create(domain, type, protocol);
+}
+
+static int64_t sys_socketpair(int domain, int type, int protocol, uintptr_t sv) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (domain != 1) return -97;
+    if ((type & 0xF) != 1 || protocol != 0) return SYS_EINVAL;
+    if (!sv) return SYS_EFAULT;
+
+    uint16_t flags = 0;
+    if (type & 0x800) flags |= FD_FLAG_NONBLOCK;
+    if (type & 0x80000) flags |= FD_FLAG_CLOEXEC;
+
+    int fds[2];
+    if (socketpair_create(t, fds, flags)) return SYS_ENOMEM;
+    if (!copyout((void *)sv, fds, sizeof fds)) {
+        fd_close(t, fds[0]);
+        fd_close(t, fds[1]);
+        return SYS_EFAULT;
+    }
+    return 0;
+}
+
+#define SYS_MSG_DONTWAIT 0x40
+#define SYS_MSG_CTRUNC   0x8
+
+static int64_t sys_sendmsg(int fd, uintptr_t hdr_ptr, int flags) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (!hdr_ptr) return SYS_EFAULT;
+
+    struct sys_msghdr hdr;
+    if (!copyin(&hdr, (const void *)hdr_ptr, sizeof hdr)) return SYS_EFAULT;
+    if (hdr.name) return SYS_EINVAL;
+    if (hdr.iovlen < 0 || hdr.iovlen > 64) return SYS_EINVAL;
+    if (hdr.iovlen > 0 && !hdr.iov) return SYS_EFAULT;
+
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_SOCKETPAIR, FD_RIGHT_WRITE);
+    if (!o) return SYS_EBADF;
+
+    struct pipe_iovec iov[64];
+    for (int i = 0; i < hdr.iovlen; i++) {
+        struct sys_iovec ki;
+        if (!copyin(&ki, (const void *)((uintptr_t)hdr.iov + i * sizeof ki), sizeof ki)) {
+            fd_put(o);
+            return SYS_EFAULT;
+        }
+        iov[i].base = ki.base;
+        iov[i].len = ki.len > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)ki.len;
+    }
+
+    struct kobject *objs[16];
+    uint16_t rights[16];
+    uint16_t flgs[16];
+    int nfds = 0;
+
+    if (hdr.control && hdr.controllen >= sizeof(struct sys_cmsghdr)) {
+        uint8_t cbuf[2048];
+        size_t clen = hdr.controllen > sizeof cbuf ? sizeof cbuf : hdr.controllen;
+        if (!copyin(cbuf, hdr.control, clen)) {
+            fd_put(o);
+            return SYS_EFAULT;
+        }
+        size_t off = 0;
+        while (off + sizeof(struct sys_cmsghdr) <= clen) {
+            struct sys_cmsghdr ch;
+            memcpy(&ch, cbuf + off, sizeof ch);
+            if (ch.len < sizeof ch || off + ch.len > clen + sizeof ch) break;
+            if (ch.level == 1 && ch.type == 1) {
+                int n = (int)((ch.len - sizeof ch) / sizeof(int));
+                if (n > 16) {
+                    fd_put(o);
+                    return SYS_EINVAL;
+                }
+                const int *fds = (const int *)(cbuf + off + sizeof ch);
+                for (int j = 0; j < n; j++) {
+                    struct kobject *fo = fd_get_checked(t, fds[j], KOBJ_TYPE_ANY, 0);
+                    if (!fo) {
+                        for (int k = 0; k < nfds; k++) kobject_put(objs[k]);
+                        fd_put(o);
+                        return SYS_EBADF;
+                    }
+                    objs[nfds] = fo;
+                    fd_get_rights(t, fds[j], &rights[nfds]);
+                    fd_get_status(t, fds[j], &flgs[nfds]);
+                    nfds++;
+                }
+                break;
+            }
+            off += (ch.len + 7) & ~(size_t)7;
+        }
+    }
+
+    uint16_t st = 0;
+    fd_get_status(t, fd, &st);
+    bool nonblock = (flags & SYS_MSG_DONTWAIT) || (st & FD_FLAG_NONBLOCK);
+    int64_t r = sockpair_sendmsg(t, o, iov, hdr.iovlen, objs, rights, flgs, nfds, nonblock);
+    fd_put(o);
+    return r;
+}
+
+static int64_t sys_recvmsg(int fd, uintptr_t hdr_ptr, int flags) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (!hdr_ptr) return SYS_EFAULT;
+
+    struct sys_msghdr hdr;
+    if (!copyin(&hdr, (const void *)hdr_ptr, sizeof hdr)) return SYS_EFAULT;
+    if (hdr.name) return SYS_EINVAL;
+    if (hdr.iovlen < 0 || hdr.iovlen > 64) return SYS_EINVAL;
+    if (hdr.iovlen > 0 && !hdr.iov) return SYS_EFAULT;
+
+    struct kobject *o = fd_get_checked(t, fd, KOBJ_SOCKETPAIR, FD_RIGHT_READ);
+    if (!o) return SYS_EBADF;
+
+    struct pipe_iovec iov[64];
+    for (int i = 0; i < hdr.iovlen; i++) {
+        struct sys_iovec ki;
+        if (!copyin(&ki, (const void *)((uintptr_t)hdr.iov + i * sizeof ki), sizeof ki)) {
+            fd_put(o);
+            return SYS_EFAULT;
+        }
+        iov[i].base = ki.base;
+        iov[i].len = ki.len > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (uint32_t)ki.len;
+    }
+
+    int maxfds = 0;
+    if (hdr.control && hdr.controllen >= sizeof(struct sys_cmsghdr))
+        maxfds = (int)((hdr.controllen - sizeof(struct sys_cmsghdr)) / sizeof(int));
+    if (maxfds > 16) maxfds = 16;
+
+    uint16_t st = 0;
+    fd_get_status(t, fd, &st);
+    bool nonblock = (flags & SYS_MSG_DONTWAIT) || (st & FD_FLAG_NONBLOCK);
+
+    int fd_out[16];
+    int nfds_out = 0;
+    bool ctrunc = false;
+    int64_t r = sockpair_recvmsg(t, o, iov, hdr.iovlen, fd_out, maxfds,
+                                 &nfds_out, &ctrunc, nonblock);
+    fd_put(o);
+    if (r < 0) return r;
+
+    hdr.flags = 0;
+    uint32_t new_controllen = 0;
+    if (ctrunc) hdr.flags |= SYS_MSG_CTRUNC;
+
+    if (nfds_out > 0 && hdr.control) {
+        uint8_t cbuf[sizeof(struct sys_cmsghdr) + 16 * sizeof(int)];
+        memset(cbuf, 0, sizeof cbuf);
+        struct sys_cmsghdr ch;
+        ch.len = (uint32_t)(sizeof ch + nfds_out * sizeof(int));
+        ch.pad = 0;
+        ch.level = 1;
+        ch.type = 1;
+        memcpy(cbuf, &ch, sizeof ch);
+        memcpy(cbuf + sizeof ch, fd_out, nfds_out * sizeof(int));
+        size_t space = (ch.len + 7) & ~(size_t)7;
+        size_t to_copy = space < hdr.controllen ? space : hdr.controllen;
+        if (!copyout(hdr.control, cbuf, to_copy)) {
+            for (int j = 0; j < nfds_out; j++) fd_close(t, fd_out[j]);
+            return SYS_EFAULT;
+        }
+        new_controllen = (uint32_t)to_copy;
+        if (space > hdr.controllen) hdr.flags |= SYS_MSG_CTRUNC;
+    } else if (ctrunc) {
+        for (int j = 0; j < nfds_out; j++) fd_close(t, fd_out[j]);
+    }
+
+    hdr.controllen = new_controllen;
+    if (!copyout((void *)hdr_ptr, &hdr, sizeof hdr)) {
+        for (int j = 0; j < nfds_out; j++) fd_close(t, fd_out[j]);
+        return SYS_EFAULT;
+    }
+    return r;
 }
 
 static int64_t sys_bind(int fd, uintptr_t addr, uint32_t addrlen) {
@@ -2054,8 +2389,7 @@ static int64_t sys_setsockopt(int fd, int level, int optname, uintptr_t optval, 
     struct kobject *o = fd_get_checked(t, fd, KOBJ_SOCKET, FD_RIGHT_WRITE);
     if (!o) return SYS_EBADF;
     fd_put(o);
-    if (level == SYS_SOL_SOCKET || level == 6) return 0;
-    if (level == 0) return SYS_EINVAL;
+    if (level == 0 || level == SYS_SOL_SOCKET || level == 6) return 0;
     return SYS_EINVAL;
 }
 
@@ -2327,6 +2661,31 @@ static int64_t sys_timerfd_gettime(int fd, uintptr_t val) {
     return timerfd_gettime(fd, (void *)val);
 }
 
+static int64_t sys_pidfd_open(int pid, uint32_t flags) {
+    return pidfd_open(pid, flags);
+}
+
+static int64_t sys_pidfd_send_signal(int fd, int sig, uintptr_t info, uint32_t flags) {
+    (void)info;
+    return pidfd_send_signal(fd, sig, flags);
+}
+
+static int64_t sys_inotify_init1(uint32_t flags) {
+    int r = inotify_create(flags);
+    return r;
+}
+
+static int64_t sys_inotify_add_watch(int fd, uintptr_t path, uint32_t mask) {
+    char kpath[256];
+    int cp_err = copy_path_resolved(path, kpath, sizeof kpath);
+    if (cp_err < 0) return cp_err;
+    return inotify_add_watch(fd, kpath, mask);
+}
+
+static int64_t sys_inotify_rm_watch(int fd, int wd) {
+    return inotify_rm_watch(fd, wd);
+}
+
 static int64_t sys_signalfd(int fd, uintptr_t mask, unsigned flags) {
     uint64_t m;
     if (!copyin(&m, (const void *)mask, sizeof m)) return SYS_EFAULT;
@@ -2355,17 +2714,17 @@ static int64_t sys_epoll_wait(int epfd, uintptr_t events, int maxevents, int tim
 static int64_t sys_sleep(unsigned ms) {
     if (ms == 0) return 0;
     struct task *t = task_current();
-    uint64_t remaining = ms;
-    while (remaining) {
-        uint32_t chunk = remaining > 60000 ? 60000 : (uint32_t)remaining;
-        uint64_t deadline = pit_get_ticks() + pit_ms_to_ticks(chunk);
-        while (pit_get_ticks() < deadline) {
-            if (t && (t->sig_pending & ~t->sig_blocked)) return SYS_EINTR;
-            task_wait(NULL, deadline);
-        }
-        remaining -= chunk;
+    uint64_t end_ns = clock_ns_now() + (uint64_t)ms * 1000000ULL;
+    for (;;) {
+        uint64_t now_ns = clock_ns_now();
+        if (now_ns >= end_ns) return 0;
+        if (t && (t->sig_pending & ~t->sig_blocked)) return SYS_EINTR;
+        uint32_t hz = pit_frequency();
+        uint64_t rem_ns = end_ns - now_ns;
+        uint64_t rem_ticks = hz ? (rem_ns * hz + 999999999ULL) / 1000000000ULL : 1;
+        if (!rem_ticks) rem_ticks = 1;
+        task_wait(NULL, pit_get_ticks() + rem_ticks);
     }
-    return 0;
 }
 
 static int64_t sys_debug_print(uintptr_t msg, unsigned len) {
@@ -2474,9 +2833,13 @@ static int64_t sys_fcntl(int fd, unsigned cmd, int64_t arg) {
     }
 }
 
+/* FIOCLEX/FIONCLEX (mlibc values): generic, handled before per-object ioctl. */
 static int64_t sys_ioctl(int fd, unsigned req, int64_t arg) {
     struct task *t = task_current();
     if (!t) return SYS_ENOSYS;
+
+    if (req == 0x5451) return fd_set_cloexec(t, fd, true);
+    if (req == 0x5450) return fd_set_cloexec(t, fd, false);
 
     struct kobject *o = fd_get_checked(t, fd, KOBJ_TYPE_ANY, 0);
     if (!o) return SYS_EBADF;
@@ -2502,6 +2865,17 @@ static int64_t sys_kill(int32_t pid, int sig) {
     if (sig < 0 || sig >= 65) return SYS_EINVAL;
     struct task *self = task_current();
     if (!self) return SYS_ENOSYS;
+    if (pid == -1) {
+        bool denied = false;
+        for (size_t i = 1; i < TASK_MAX; i++) {
+            struct task *t = task_at(i);
+            if (!t || !t->in_use || t->zombie) continue;
+            if (t->pid == self->pid || t->pid == 1) continue;
+            if (!may_signal(self, t)) { denied = true; continue; }
+            if (sig) task_signal_post(t, sig);
+        }
+        return denied ? SYS_EPERM : 0;
+    }
     if (pid <= 0) {
         uint32_t pgid = pid < 0 ? (uint32_t)(-pid) : self->pgid;
         if (!task_pgrp_exists(pgid)) return SYS_ESRCH;
@@ -2527,6 +2901,92 @@ static int64_t sys_kill(int32_t pid, int sig) {
     if (!may_signal(self, t)) return SYS_EPERM;
     if (sig == 0) return 0;
     task_signal_post(t, sig);
+    return 0;
+}
+
+static inline void rb_outb(uint16_t port, uint8_t val) {
+    __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port) : "memory");
+}
+
+static inline void rb_outw(uint16_t port, uint16_t val) {
+    __asm__ volatile("outw %0, %1" : : "a"(val), "Nd"(port) : "memory");
+}
+
+static inline uint8_t rb_inb(uint16_t port) {
+    uint8_t val;
+    __asm__ volatile("inb %1, %0" : "=a"(val) : "Nd"(port));
+    return val;
+}
+
+/*
+ * Machine reset/poweroff through the firmware power interfaces:
+ * the ACPI FADT reset register and PM1a control block where
+ * present, with the legacy port 0x92 / keyboard controller reset
+ * and QEMU PIIX PM port as fallbacks.
+ * i dont doing that much is needed,but idk.
+ */
+static void machine_reboot(void) {
+    struct acpi_sdt_header *fadt = acpi_get_fadt();
+    if (fadt && fadt->length >= 129) {
+        const uint8_t *f = (const uint8_t *)fadt;
+        if (f[116] == 1) {
+            uint32_t addr = 0;
+            for (int i = 0; i < 4; i++) addr |= (uint32_t)f[120 + i] << (i * 8);
+            if (addr) {
+                rb_outb((uint16_t)addr, f[128]);
+                rb_outb((uint16_t)addr, f[128]);
+            }
+        }
+    }
+    rb_outb(0x92, 0x02);
+    while (rb_inb(0x64) & 2) {
+    }
+    rb_outb(0x64, 0xFE);
+}
+
+static void machine_poweroff(void) {
+    uint32_t pm1a = 0x604;
+    struct acpi_sdt_header *fadt = acpi_get_fadt();
+    if (fadt && fadt->length >= 68) {
+        const uint8_t *f = (const uint8_t *)fadt;
+        uint32_t v = 0;
+        for (int i = 0; i < 4; i++) v |= (uint32_t)f[64 + i] << (i * 8);
+        if (v) pm1a = v;
+    }
+    rb_outw((uint16_t)pm1a, (uint16_t)((7 << 10) | (1 << 13)));
+    rb_outw(0x604, 0x2000);
+}
+
+#define RB_CMD_AUTOBOOT 0x01234567u
+#define RB_CMD_HALT 0xcdef0123u
+#define RB_CMD_POWER_OFF 0x4321fedcu
+#define RB_CMD_CAD_ON 0x89abcdefu
+#define RB_CMD_CAD_OFF 0u
+
+static int64_t sys_reboot(uint32_t magic1, uint32_t magic2, uint32_t cmd) {
+    struct task *t = task_current();
+    if (!t || !in_user()) return SYS_EINVAL;
+    if (magic1 != 0xfee1deadu || magic2 != 0x28121969u) return SYS_EINVAL;
+    if (cmd != RB_CMD_AUTOBOOT && cmd != RB_CMD_HALT && cmd != RB_CMD_POWER_OFF) {
+        if (cmd == RB_CMD_CAD_ON || cmd == RB_CMD_CAD_OFF || cmd == 0) return 0;
+        return SYS_EINVAL;
+    }
+    if (t->euid != 0) return SYS_EPERM;
+
+    kprintf(PRINT_SERIAL, "SYSTEM: %s\n",
+            cmd == RB_CMD_POWER_OFF ? "powering off"
+            : cmd == RB_CMD_AUTOBOOT ? "rebooting"
+                                     : "halting");
+    fs_sync();
+
+    if (cmd == RB_CMD_POWER_OFF)
+        machine_poweroff();
+    else if (cmd == RB_CMD_AUTOBOOT)
+        machine_reboot();
+
+    __asm__ volatile("cli" ::: "memory");
+    for (;;)
+        __asm__ volatile("hlt" ::: "memory");
     return 0;
 }
 
@@ -2691,6 +3151,8 @@ static int64_t sys_rename(uintptr_t oldp, uintptr_t newp) {
     if (pr) return pr;
     pr = may_modify_parent(task_current(), kn, 3);
     if (pr) return pr;
+    if (sticky_denied(task_current(), ko)) return SYS_EPERM;
+    if (sticky_denied(task_current(), kn)) return SYS_EPERM;
     return (int64_t)fs_rename(ko, kn);
 }
 
@@ -2719,7 +3181,9 @@ static int64_t sys_chown(uintptr_t path, int uid, int gid) {
     if (!fs_lookup(kp, &node)) return SYS_ENOENT;
     int r = may_chown(t, &node, uid, gid);
     if (r) return r;
-    return (int64_t)fs_node_chown(&node, uid, gid);
+    r = (int64_t)fs_node_chown(&node, uid, gid);
+    if (r == 0) inotify_event_path(kp, IN_ATTRIB, 0);
+    return r;
 }
 
 static int64_t sys_fchown(int fd, int uid, int gid) {
@@ -2731,16 +3195,24 @@ static int64_t sys_fchown(int fd, int uid, int gid) {
     int r = may_chown(t, f->node, uid, gid);
     if (r) { kobject_put(o); return r; }
     r = fs_node_chown(f->node, uid, gid);
+    if (r == 0) inotify_event_path(f->path, IN_ATTRIB, 0);
     kobject_put(o);
     return r;
 }
 
 static int64_t sys_statfs(uintptr_t path, uintptr_t buf) {
-    (void)path;
     if (!buf) return SYS_EFAULT;
 
+    char kpath[256];
+    const char *use_path = NULL;
+    if (path && in_user()) {
+        int cp_err = copy_path_resolved(path, kpath, sizeof kpath);
+        if (cp_err < 0) return cp_err;
+        use_path = kpath;
+    }
+
     fs_statfs_t st;
-    int r = fs_statfs(&st);
+    int r = vfs_statfs_at(use_path, &st);
     if (r) return r;
 
     struct sys_statfs out;
@@ -2776,7 +3248,9 @@ static int64_t sys_chmod(uintptr_t path, unsigned mode) {
     int r = may_chmod(t, &node);
     if (r) return r;
 
-    return (int64_t)fs_node_chattr(&node, mode);
+    r = (int64_t)fs_node_chattr(&node, mode);
+    if (r == 0) inotify_event_path(kpath, IN_ATTRIB, 0);
+    return r;
 }
 
 static int64_t sys_fchmod(int fd, unsigned mode) {
@@ -2904,6 +3378,44 @@ void task_sig_check(struct task *t, struct isr_frame *frame) {
     deliver_signals(t, frame, false);
 }
 
+static paddr_t sigtramp_phys;
+
+static bool sigtramp_ensure(struct vmspace *vs) {
+    if (!vs) return false;
+    if (vs->sig_tramp) return true;
+
+    if (!sigtramp_phys) {
+        paddr_t p;
+        if (!pmm_alloc(&p, 1)) return false;
+        uint8_t *code = (uint8_t *)(vmm_hhdm_offset + p);
+        memset(code, 0x90, PAGE_SIZE);
+        code[0] = 0xB8;
+        code[1] = SYS_SIGRETURN & 0xFF;
+        code[2] = (SYS_SIGRETURN >> 8) & 0xFF;
+        code[3] = 0;
+        code[4] = 0;
+        code[5] = 0x0F;
+        code[6] = 0x05;
+        code[7] = 0xC3;
+        __atomic_store_n(&sigtramp_phys, p, __ATOMIC_RELEASE);
+    }
+
+    vaddr_t page;
+    if (!vm_find_free(vs, 0x0000000030000000ULL, 0x000000003FF00000ULL,
+                      PAGE_SIZE, &page))
+        return false;
+    if (vm_region_add(vs, page, page + PAGE_SIZE,
+                      VM_PROT_READ | VM_PROT_EXEC, VM_BACKING_ANON) != 0)
+        return false;
+    if (!vm_map_phys(vs, page, __atomic_load_n(&sigtramp_phys, __ATOMIC_ACQUIRE),
+                     1, VM_PROT_READ | VM_PROT_EXEC)) {
+        vm_region_remove(vs, page, page + PAGE_SIZE);
+        return false;
+    }
+    vs->sig_tramp = page;
+    return true;
+}
+
 static void deliver_signals(struct task *t, struct isr_frame *frame, bool allow_term) {
     if (!t) return;
     uint64_t fatal = 1ULL << (ABI_SIGKILL - 1);
@@ -2942,37 +3454,18 @@ static void deliver_signals(struct task *t, struct isr_frame *frame, bool allow_
 
     uint64_t rsp0 = frame->rsp - 128;
     uint64_t top = rsp0 & ~0xFULL;
-    uint64_t stub = top;
     uint64_t saved_at = top - sizeof(struct isr_frame);
     uint64_t slot = saved_at - 8;
 
     if (slot < 0x4000 || top >= USER_MAX) return;
-
-    struct task *sig_t = t;
-    struct page_table *sig_root = sig_t->pml4 ? sig_t->pml4 :
-                                  (sig_t->vs ? sig_t->vs->pml4 : NULL);
-    if (sig_root) {
-        vmm_user_page_exec(sig_root, stub & ~(vaddr_t)(PAGE_SIZE - 1));
-        vmm_user_page_exec(sig_root, slot & ~(vaddr_t)(PAGE_SIZE - 1));
-    }
+    if (!sigtramp_ensure(t->vs)) return;
+    uint64_t stub = t->vs->sig_tramp;
 
     struct isr_frame saved = *frame;
     if (!copyout((void *)saved_at, &saved, sizeof saved)) return;
 
     uint64_t stub_addr = stub;
     if (!copyout((void *)slot, &stub_addr, sizeof stub_addr)) return;
-
-    uint8_t code[16];
-    for (int i = 0; i < 16; i++) code[i] = 0x90;
-    code[0] = 0xB8;
-    code[1] = SYS_SIGRETURN & 0xFF;
-    code[2] = (SYS_SIGRETURN >> 8) & 0xFF;
-    code[3] = 0;
-    code[4] = 0;
-    code[5] = 0x0F;
-    code[6] = 0x05;
-    code[7] = 0xC3;
-    if (!copyout((void *)stub, code, sizeof code)) return;
 
     t->sig_saved_blocked = t->sig_blocked;
     t->sig_blocked |= bit | t->sig_act_mask[s];
@@ -3011,17 +3504,27 @@ void syscall_init(void) {
 void syscall_dispatch(struct isr_frame *frame) {
     current_frame = frame;
     struct task *dis_t = task_current();
+    /*
+     * Syscalls enter with IF clear (SFMASK/int gate). Re-enable it:
+     * a syscall that spins on a lock or waits for an IRQ-driven
+     * wakeup must not keep its CPU from servicing interrupts.
+     */
+    if ((frame->cs & 3) != 0)
+        __asm__ volatile("sti" ::: "memory");
     if (frame->rax == SYS_SIGRETURN) {
         sig_return(frame);
+        current_frame = NULL;
         return;
     }
     switch (frame->rax) {
         SYSCALLS
         default:
             frame->rax = SYS_ENOSYS;
+            current_frame = NULL;
             return;
     }
     net_process();
     deliver_signals(dis_t, frame, true);
     if (dis_t && dis_t->sig_terminate) task_exit_code(dis_t->exit_code);
+    current_frame = NULL;
 }

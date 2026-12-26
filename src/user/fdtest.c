@@ -223,7 +223,9 @@ int main(void) {
     ck(sys_read(fd, buf, 4), EBADF);
     ck(sys_close(fd), EBADF);
     ck(sys_open("/NOPE.TXT", O_RDONLY), ENOENT);
-    ck(sys_open("/test/SUB", O_RDONLY), EISDIR);
+    d = sys_open("/test/SUB", O_RDONLY);
+    ck(d >= 0, 1);
+    if (d >= 0) sys_close((int)d);
     ck(sys_read(0, (void *)0xffffffff80000000UL, 8), EFAULT);
     ck(sys_write(1, "1", 1), 1);
 

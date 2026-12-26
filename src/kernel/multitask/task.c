@@ -1,4 +1,5 @@
 #include "task.h"
+#include "kernel/fd/pidfd.h"
 #include "abi/abi.h"
 #include "kernel/lib/string.h"
 #include "kernel/kprintf/kprintf.h"
@@ -43,7 +44,18 @@ _Static_assert(sizeof(struct isr_frame) == 176, "frame layout");
 
 static struct task tasks[TASK_MAX];
 static uint32_t next_pid = 1;
+static uint32_t forced_pid;
 static uint32_t init_pid;
+
+static uint32_t alloc_pid(void) {
+    uint32_t f = __atomic_exchange_n(&forced_pid, 0, __ATOMIC_ACQ_REL);
+    if (f) return f;
+    return __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+}
+
+void task_force_next_pid(uint32_t pid) {
+    __atomic_store_n(&forced_pid, pid, __ATOMIC_RELEASE);
+}
 static spinlock_t sched_lock = SPINLOCK_INIT;
 static uint32_t idle_slot[MAX_CPUS];
 
@@ -312,6 +324,8 @@ static void task_release(struct task *t) {
     t->stop_reported = false;
     t->cwd[0] = '/';
     t->cwd[1] = 0;
+    t->rootdir[0] = '/';
+    t->rootdir[1] = 0;
     t->copy_active = false;
     task_fpu_init_state(t);
 }
@@ -389,6 +403,8 @@ void task_init(void) {
         tasks[i].pg_next = 0;
         tasks[i].cwd[0] = '/';
         tasks[i].cwd[1] = 0;
+        tasks[i].rootdir[0] = '/';
+        tasks[i].rootdir[1] = 0;
         fd_table_init(&tasks[i]);
     }
 
@@ -471,10 +487,10 @@ struct task *task_spawn(const char *name, void (*entry)(void)) {
     t->term_signal = 0;
     task_sig_reset(t);
     t->cpu = TASK_CPU_ANY;
-    t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    t->pid = alloc_pid();
     task_init_creds(t);
     task_pgrp_join(t, 0, 0);
-    t->name = name;
+    task_set_comm(t, name);
 
     lock_release(LOCK_SCHED, &sched_lock);
 
@@ -592,10 +608,10 @@ static struct task *spawn_ring3(const char *name, paddr_t code_phys, size_t code
     t->term_signal = 0;
     task_sig_reset(t);
     t->cpu = TASK_CPU_ANY;
-    t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    t->pid = alloc_pid();
     task_init_creds(t);
     task_pgrp_join(t, 0, 0);
-    t->name = name;
+    task_set_comm(t, name);
     fd_table_init(t);
     fd_install_stdio(t);
 
@@ -680,7 +696,7 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
     t->term_signal = 0;
     task_sig_inherit(t, parent);
     t->cpu = TASK_CPU_ANY;
-    t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    t->pid = alloc_pid();
     t->uid = parent->uid;
     t->euid = parent->euid;
     t->suid = parent->suid;
@@ -691,9 +707,10 @@ struct task *task_spawn_thread(struct task *parent, const char *name,
     t->ngroups = parent->ngroups;
     t->umask = parent->umask;
     /* group inherited above */
-    t->name = name;
+    task_set_comm(t, name);
 
     for (size_t i = 0; i < FD_PATH_MAX; i++) t->cwd[i] = parent->cwd[i];
+    for (size_t i = 0; i < sizeof t->rootdir; i++) t->rootdir[i] = parent->rootdir[i];
 
     fd_table_clone(t, parent);
 
@@ -779,6 +796,7 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
         child_vs->stack_top = vs->stack_top;
         child_vs->stack_bottom = vs->stack_bottom;
         child_vs->has_stack = vs->has_stack;
+        child_vs->sig_tramp = vs->sig_tramp;
     }
 
     struct task *t = &tasks[slot];
@@ -880,7 +898,7 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     t->term_signal = 0;
     task_sig_inherit(t, parent);
     t->cpu = TASK_CPU_ANY;
-    t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    t->pid = alloc_pid();
     t->uid = parent->uid;
     t->euid = parent->euid;
     t->suid = parent->suid;
@@ -891,7 +909,7 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     t->ngroups = parent->ngroups;
     t->umask = parent->umask;
     /* group inherited above */
-    t->name = name;
+    task_set_comm(t, name);
 
     if (clone_fds) {
         fd_table_clone(t, parent);
@@ -903,6 +921,7 @@ struct task *task_spawn_fork(struct task *parent, const char *name,
     if (tid_out) *tid_out = t->pid;
 
     for (size_t i = 0; i < FD_PATH_MAX; i++) t->cwd[i] = parent->cwd[i];
+    for (size_t i = 0; i < sizeof t->rootdir; i++) t->rootdir[i] = parent->rootdir[i];
 
     lock_release(LOCK_SCHED, &sched_lock);
     return t;
@@ -1087,10 +1106,10 @@ struct task *task_spawn_vmspace(const char *name, struct vmspace *vs, vaddr_t en
     t->term_signal = 0;
     task_sig_reset(t);
     t->cpu = TASK_CPU_ANY;
-    t->pid = __atomic_add_fetch(&next_pid, 1, __ATOMIC_RELAXED);
+    t->pid = alloc_pid();
     task_init_creds(t);
     task_pgrp_join(t, 0, 0);
-    t->name = name;
+    task_set_comm(t, name);
 
     fd_table_init(t);
     fd_install_stdio(t);
@@ -1195,6 +1214,7 @@ static void task_switch_to(struct isr_frame *frame, bool force_away) {
     task_fpu_save();
 
     tasks[current_slot()].frame = frame;
+    tasks[current_slot()].syscall_frame = cpu_self()->syscall_frame;
 
     task_reap_zombies();
 
@@ -1235,6 +1255,7 @@ static void task_switch_to(struct isr_frame *frame, bool force_away) {
         for (;;) __asm__ volatile("hlt");
     }
 
+    cpu_self()->syscall_frame = tasks[current_slot()].syscall_frame;
     task_kstack_update();
     task_aspace_update();
 
@@ -1291,7 +1312,7 @@ void smp_resched_handler(struct isr_frame *frame) {
 
 void smp_shootdown_handler(struct isr_frame *frame) {
     (void)frame;
-    cpu_flush_pcid();
+    cpu_flush_tlb_all();
     vmm_shootdown_ack();
     if (cpu_self()->lapic_base) lapic_eoi(cpu_self()->lapic_base);
 }
@@ -1310,6 +1331,7 @@ void task_exit_code(uint64_t code) {
     struct task *self = &tasks[current_slot()];
 
     self->exit_code = code;
+    pidfd_notify_exit(self->pid);
     fd_tty_task_gone(self->pid);
     fd_table_clear(self);
 
@@ -1491,15 +1513,17 @@ bool task_wait(void *chan, uint64_t deadline) {
     return timed_out;
 }
 
-void task_wake_chan_n(void *chan, unsigned count) {
-    if (!chan || !count) return;
+unsigned task_wake_chan_n(void *chan, unsigned count) {
+    if (!chan || !count) return 0;
+    unsigned woken = 0;
     __atomic_add_fetch(&chan_epoch_v, 1, __ATOMIC_ACQ_REL);
-    for (size_t i = 0; i < TASK_MAX && count; i++) {
+    for (size_t i = 0; i < TASK_MAX && woken < count; i++) {
         if (tasks[i].in_use && tasks[i].wait_chan == chan) {
             task_release_wait(&tasks[i], i);
-            count--;
+            woken++;
         }
     }
+    return woken;
 }
 
 void task_wake_chan(void *chan) {
@@ -1833,6 +1857,22 @@ size_t task_user_frames(void) {
         frames += vmm_count_user_frames(t->pml4);
     }
     return frames;
+}
+
+void task_set_comm(struct task *t, const char *name) {
+    if (!t) return;
+    t->comm[0] = 0;
+    if (!name || !*name) return;
+    const char *base = name;
+    for (const char *p = name; *p; p++)
+        if (*p == '/') base = p + 1;
+    size_t n = 0;
+    while (base[n] && n < 15) {
+        t->comm[n] = base[n];
+        n++;
+    }
+    t->comm[n] = 0;
+    t->name = t->comm;
 }
 
 void task_set_exe_path(struct task *t, const char *path) {

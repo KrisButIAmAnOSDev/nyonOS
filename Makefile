@@ -1,6 +1,9 @@
 CC = ccache gcc
 LD = ld
-JOBS ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+JOBS ?= $(shell nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 6)
+ifeq ($(shell test $(JOBS) -gt 6 && echo yes),yes)
+JOBS := 6
+endif
 ifneq ($(findstring j,$(MAKEFLAGS)),)
 else
 MAKEFLAGS += -j$(JOBS)
@@ -32,18 +35,73 @@ OBJ = $(addprefix obj/,$(CFILES:.c=.c.o) $(SFILES:.s=.s.o) $(SFILES_S:.S=.S.o))
 DEP = $(OBJ:.o=.d)
 DEPFLAGS = -MMD -MP
 OUTPUT := nyonOS
-QEMU_CPU = qemu64,+nx,+smep,+smap,+pcid,+rdrand,+rdseed,+fsgsbase,+invpcid
-QEMU_SMP ?= 1
-QEMU_KVM ?=
 
-QEMU_EXT2 = build/ext2.img
+# ---- user configuration (override on the command line) ----
+# make build                         # disk only, no QEMU
+# make run                           # build + boot (foreground)
+# make run KVM=1 SMP=2 RAM=2048      # examples
+# make run PORTS="runit busybox bash gcc"
+# make run-test                      # headless boot-suite check
+PORTS     ?= runit busybox bash
+BOOT_TESTS ?= 0
+
+SMP       ?= 4
+RAM       ?= 1024
+KVM       ?= 0
+NET       ?= user
+HOSTFWD   ?= 2223-:2222
+TAP_IF    ?= tap0
+AUDIO     ?= 1
+DISPLAY   ?= auto
+SERIAL    ?= stdio
+CPU       ?= qemu64,+nx,+smep,+smap,+pcid,+rdrand,+rdseed,+fsgsbase,+invpcid
+TEST_TIMEOUT ?= 50
+
+QEMU_KVM_FLAG :=
+ifeq ($(KVM),1)
+QEMU_KVM_FLAG := -enable-kvm
+endif
+
+QEMU_NET :=
+ifeq ($(NET),user)
+ifneq ($(HOSTFWD),)
+QEMU_NET := -nic none -device rtl8139,netdev=n1 -netdev user,id=n1,hostfwd=tcp::$(HOSTFWD)
+else
+QEMU_NET := -nic none -device rtl8139,netdev=n1 -netdev user,id=n1
+endif
+else ifeq ($(NET),tap)
+QEMU_NET := -nic none -device rtl8139,netdev=n1 -netdev tap,id=n1,ifname=$(TAP_IF),script=no,downscript=no
+else ifneq ($(NET),none)
+$(error NET must be user, tap or none (got "$(NET)"))
+endif
+
+QEMU_AUDIO :=
+ifeq ($(AUDIO),1)
+QEMU_AUDIO := -device AC97
+endif
+
+QEMU_DISPLAY :=
+ifeq ($(DISPLAY),none)
+QEMU_DISPLAY := -display none
+endif
+
+QEMU_SERIAL :=
+ifeq ($(SERIAL),stdio)
+QEMU_SERIAL := -serial stdio
+else ifeq ($(SERIAL),none)
+QEMU_SERIAL := -serial none
+else
+QEMU_SERIAL := -serial $(SERIAL)
+endif
+
 QEMU_FAT ?=
 QEMU_FAT_DRIVE = -drive format=raw,file=$(QEMU_FAT)
 
-QEMU = qemu-system-x86_64 -cpu $(QEMU_CPU) \
+QEMU = qemu-system-x86_64 $(QEMU_KVM_FLAG) -smp $(SMP) -m $(RAM) -cpu $(CPU) \
        -drive format=raw,file=nyonOS.img \
        $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) \
-       -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
+       $(QEMU_NET) $(QEMU_AUDIO) $(QEMU_DISPLAY) $(QEMU_SERIAL) \
+       -no-reboot -k en-us
 
 EXCLUDE = $(shell find -L src/user -type f 2>/dev/null)
 
@@ -58,12 +116,29 @@ $(PERCPU_OFF): src/arch/x86_64/cpu/cpu.h scripts/gen_percpu_off.py
 	mkdir -p obj
 	python3 scripts/gen_percpu_off.py src $@
 
-.PHONY: all imageall kernel image run clean run-kvm run-all run-ihatedisplay run-ihatedisplay-kvm fastfetch ports
+.PHONY: all build help kernel image run run-kvm clean fastfetch ports-deps
 
-all: imageall
-	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
+all: build
 
-ports:
+help:
+	@echo "targets:"
+	@echo "  make build        build kernel+userland+nyonOS.img (no tests)"
+	@echo "  make run          build, then boot QEMU in the foreground"
+	@echo "  make run-test     headless boot-suite verdict (<=50s)"
+	@echo "  make run-test-kvm same with KVM (<=50s)"
+	@echo "  make clean        remove build outputs"
+	@echo ""
+	@echo "variables (make <target> VAR=value):"
+	@echo "  PORTS=$(PORTS)"
+	@echo "    space-separated staged ports; PORTS=all stages everything present"
+	@echo "    known: runit busybox bash gcc cpython openssh links xbps nano lua sdl tinygl butterscotch"
+	@echo "           micropython fastfetch dropbear sdl tcc bc zlib terminfo"
+	@echo "  SMP=$(SMP) RAM=$(RAM) KVM=$(KVM) NET=$(NET) AUDIO=$(AUDIO)"
+	@echo "  DISPLAY=$(DISPLAY) SERIAL=$(SERIAL) HOSTFWD=$(HOSTFWD) TAP_IF=$(TAP_IF)"
+	@echo "  CPU=$(CPU)"
+	@echo "  JOBS=$(JOBS) BOOT_TESTS=$(BOOT_TESTS) TEST_TIMEOUT=$(TEST_TIMEOUT)"
+
+ports-deps:
 	@python3 tools/build_nano.py > /dev/null 2>&1 || true
 	@$(MAKE) --no-print-directory fastfetch > /dev/null 2>&1 || true
 	@bash tools/build_lua.sh > /dev/null 2>&1 || true
@@ -75,14 +150,16 @@ ports:
 	@bash tools/build_zlib.sh > /dev/null 2>&1 || true
 	@bash tools/build_bc.sh > /dev/null 2>&1 || true
 	@bash tools/build_sdl2.sh > /dev/null 2>&1 || true
+	@bash tools/build_tinygl.sh > /dev/null 2>&1 || true
+	@bash tools/build_butterscotch.sh > /dev/null 2>&1 || true
 
-imageall: kernel user $(ASM_ABI) $(PERCPU_OFF) ports
+build: kernel user $(ASM_ABI) $(PERCPU_OFF)
 	@NANO_BIN=$$(python3 tools/build_nano.py 2>/dev/null); \
 	FASTFETCH_BIN=$$($(MAKE) --no-print-directory fastfetch 2>/dev/null); \
 	if [ -n "$$NANO_BIN" ]; then \
-		NYONOS_NANO="$$NANO_BIN" NYONOS_TERMINFO="build/ports/terminfo" NYONOS_FASTFETCH="$$FASTFETCH_BIN" ./build.sh; \
+		NYONOS_PORTS="$(PORTS)" BOOT_TESTS="$(BOOT_TESTS)" NYONOS_NANO="$$NANO_BIN" NYONOS_TERMINFO="build/ports/terminfo" NYONOS_FASTFETCH="$$FASTFETCH_BIN" ./build.sh; \
 	else \
-		NYONOS_FASTFETCH="$$FASTFETCH_BIN" ./build.sh; \
+		NYONOS_PORTS="$(PORTS)" BOOT_TESTS="$(BOOT_TESTS)" NYONOS_FASTFETCH="$$FASTFETCH_BIN" ./build.sh; \
 	fi
 
 kernel: bin/$(OUTPUT)
@@ -110,9 +187,8 @@ obj/%.S.o: %.S
 	mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(DEPFLAGS) -c $< -o $@
 
-image: kernel user $(ASM_ABI) $(PERCPU_OFF)
-	@FASTFETCH_BIN=$$($(MAKE) --no-print-directory fastfetch 2>/dev/null); \
-	NYONOS_FASTFETCH="$$FASTFETCH_BIN" ./build.sh
+# Back-compat alias for old scripts.
+image: build
 
 fastfetch:
 	@if [ -x tools/build_fastfetch.sh ] && [ ! -f tools/fastfetch.bin ]; then \
@@ -124,31 +200,44 @@ fastfetch:
 user:
 	$(MAKE) -C src/user NYONOS_MLIBC_CC="$(NYONOS_MLIBC_CC)" NYONOS_MLIBC_LD="$(NYONOS_MLIBC_LD)"
 
-run:
-	$(MAKE) clean
-	$(MAKE) kernel user $(ASM_ABI) $(PERCPU_OFF)
-	./build.sh
-	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
+run: build
+	$(QEMU)
 
 run-kvm:
-	$(MAKE) run QEMU_KVM=-enable-kvm
+	$(MAKE) run KVM=1
 
-run-all:
-	$(MAKE) clean
-	$(MAKE) kernel user $(ASM_ABI) $(PERCPU_OFF)
-	./build.sh
-	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -nic none -device rtl8139,netdev=n1 -netdev user,id=n1 -device AC97 -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us
+TEST_LOG = build/test.log
 
-run-ihatedisplay: image
-	qemu-system-x86_64 $(QEMU_KVM) -smp $(QEMU_SMP) -cpu $(QEMU_CPU) -drive format=raw,file=nyonOS.img $(if $(QEMU_FAT),$(QEMU_FAT_DRIVE)) -d int,cpu_reset -D qemu.log -serial stdio -no-reboot -k en-us -display none
+run-test:
+	$(MAKE) --no-print-directory build BOOT_TESTS=1 PORTS="runit busybox bash gcc cpython openssh links xbps dropbear nano"
+	rm -f $(TEST_LOG)
+	timeout $(TEST_TIMEOUT) qemu-system-x86_64 $(QEMU_KVM_FLAG) -smp $(SMP) -m $(RAM) -cpu $(CPU) -drive format=raw,file=nyonOS.img -serial file:$(TEST_LOG) -no-reboot -k en-us -display none -nic none -device rtl8139,netdev=n1 -netdev user,id=n1 & \
+	qpid=$$!; \
+	elapsed=0; \
+	while [ $$elapsed -lt $(TEST_TIMEOUT) ]; do \
+		if grep -aq '^login: ' $(TEST_LOG) 2>/dev/null; then break; fi; \
+		if ! kill -0 $$qpid 2>/dev/null; then break; fi; \
+		sleep 1; elapsed=$$((elapsed + 1)); \
+	done; \
+	kill $$qpid 2>/dev/null; \
+	wait $$qpid 2>/dev/null; \
+	fails=$$(grep -ac FAIL $(TEST_LOG) 2>/dev/null || true); \
+	panics=$$(grep -ac 'PANIC\|panic:' $(TEST_LOG) 2>/dev/null || true); \
+	if grep -aq '^login: ' $(TEST_LOG) && [ "$$fails" = "0" ] && [ "$$panics" = "0" ]; then \
+		echo "TEST PASSED in $${elapsed}s (log: $(TEST_LOG))"; \
+	else \
+		echo "TEST FAILED after $${elapsed}s (fails=$$fails panics=$$panics, log: $(TEST_LOG))"; \
+		grep -aE 'FAIL|PANIC|panic:' $(TEST_LOG) | head -20; \
+		exit 1; \
+	fi
 
-run-ihatedisplay-kvm:
-	$(MAKE) run-ihatedisplay QEMU_KVM=-enable-kvm
+run-test-kvm:
+	$(MAKE) run-test KVM=1
 
 clean:
 	rm -rf bin obj
 	$(MAKE) -C src/user clean
 
-.PHONY: all kernel image run run-kvm run-ihatedisplay run-ihatedisplay-kvm clean
+.PHONY: all kernel image run run-kvm run-ihatedisplay run-ihatedisplay-kvm run-test run-test-kvm clean
 
 -include $(DEP)

@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "kernel/mm/vmm/vmm.h"
+#include "kernel/sync/sync.h"
 
 #define VM_MAX_REGIONS 256
 #define VM_MAX_ARGV 256
@@ -35,12 +36,14 @@ struct vm_region {
 struct vmspace {
     struct page_table *pml4;
     uint32_t refcount;
+    spinlock_t lock;
     struct vm_region regions[VM_MAX_REGIONS];
     size_t region_count;
     vaddr_t stack_base;
     vaddr_t stack_top;
     vaddr_t stack_bottom;
     bool has_stack;
+    vaddr_t sig_tramp;
 };
 
 struct vmspace *vm_create(void);

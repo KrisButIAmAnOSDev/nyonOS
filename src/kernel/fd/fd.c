@@ -8,6 +8,9 @@
 #include "kernel/crypto/random.h"
 #include "kernel/fd/memfd.h"
 #include "kernel/fd/epoll.h"
+#include "kernel/fd/inotify.h"
+#include "kernel/fs/fs.h"
+#include "kernel/pipe/pipe.h"
 #include "kernel/sync/sync.h"
 #include "kernel/sync/preempt.h"
 #include "kernel/multitask/task.h"
@@ -349,6 +352,7 @@ int fd_truncate(struct task *t, int fd, uint64_t len) {
     if (o->type == KOBJ_FILE) {
         struct file *f = (struct file *)o;
         r = len > 0xFFFFFFFFULL ? ABI_EFBIG : fs_node_resize(f->node, (uint32_t)len);
+        if (r == 0) inotify_event_path(f->path, IN_MODIFY, 0);
     } else if (o->type == KOBJ_MEMFD) {
         r = memfd_truncate(o, len);
     } else {
@@ -370,6 +374,7 @@ int fd_utimens(struct task *t, int fd, int64_t atime, int64_t mtime) {
     if (!o) return FD_EBADF;
     struct file *f = (struct file *)o;
     int r = fs_node_utimens(f->node, atime, mtime);
+    if (r == 0) inotify_event_path(f->path, IN_ATTRIB, 0);
     kobject_put(o);
     return r;
 }
@@ -383,6 +388,7 @@ int fd_chmod(struct task *t, int fd, unsigned mode) {
         return FD_EPERM;
     }
     int r = fs_node_chattr(f->node, mode);
+    if (r == 0) inotify_event_path(f->path, IN_ATTRIB, 0);
     kobject_put(o);
     return r;
 }
@@ -567,6 +573,72 @@ void fd_put(struct kobject *o) {
     kobject_put(o);
 }
 
+int64_t fd_copy_file_range(struct task *t, int fd_in, int64_t *off_in,
+                           int fd_out, int64_t *off_out, uint32_t len) {
+    if (!t || !len) return 0;
+
+    struct kobject *in = fd_get_checked(t, fd_in, KOBJ_TYPE_ANY, FD_RIGHT_READ);
+    if (!in) return FD_EBADF;
+    struct kobject *out = fd_get_checked(t, fd_out, KOBJ_TYPE_ANY, FD_RIGHT_WRITE);
+    if (!out) {
+        kobject_put(in);
+        return FD_EBADF;
+    }
+    if (!in->ops || !in->ops->read_at || !out->ops || !out->ops->write_at) {
+        kobject_put(in);
+        kobject_put(out);
+        return FD_EINVAL;
+    }
+
+    uint64_t ipos = 0, opos = 0;
+    struct file *fin = in->type == KOBJ_FILE ? (struct file *)in : NULL;
+    struct file *fout = out->type == KOBJ_FILE ? (struct file *)out : NULL;
+    if (fin) ipos = off_in ? (uint64_t)*off_in : fin->pos;
+    if (fout) {
+        if (fout->append) fout->pos = fout->node->size;
+        opos = off_out ? (uint64_t)*off_out : fout->pos;
+    }
+
+    uint64_t total = 0;
+    uint8_t *buf = kmalloc(65536);
+    if (!buf) {
+        kobject_put(in);
+        kobject_put(out);
+        return FD_ENOMEM;
+    }
+
+    while (total < len) {
+        uint32_t want = len - (uint32_t)total;
+        if (want > 65536) want = 65536;
+        int64_t r = in->ops->read_at(in, buf, want, ipos + total);
+        if (r < 0) {
+            if (!total) total = (uint64_t)r;
+            break;
+        }
+        if (!r) break;
+        int64_t w = out->ops->write_at(out, buf, (uint32_t)r, opos + total);
+        if (w < 0) {
+            if (!total) total = (uint64_t)w;
+            break;
+        }
+        if (!w) break;
+        total += (uint64_t)w;
+        if ((uint64_t)w < (uint64_t)r) break;
+    }
+
+    kfree(buf);
+    if (fin && !off_in && total > 0)
+        __atomic_fetch_add(&fin->pos, total, __ATOMIC_RELAXED);
+    if (fout && !off_out && total > 0)
+        __atomic_fetch_add(&fout->pos, total, __ATOMIC_RELAXED);
+    if (fin && off_in) *off_in = (int64_t)(ipos + total);
+    if (fout && off_out) *off_out = (int64_t)(opos + total);
+
+    kobject_put(in);
+    kobject_put(out);
+    return (int64_t)total;
+}
+
 int64_t fd_read(struct task *t, int fd, void *ubuf, uint32_t len) {
     struct kobject *o = fd_get_checked(t, fd, KOBJ_TYPE_ANY, FD_RIGHT_READ);
     if (!o) return FD_EBADF;
@@ -698,6 +770,7 @@ static int64_t file_write_at(struct kobject *o, const void *ubuf, uint32_t len, 
     if (!f->writable) return FD_EACCES;
     int r = fs_node_write(f->node, (uint32_t)off, ubuf, len);
     if (r < 0) return r;
+    if (r > 0) inotify_event_path(f->path, IN_MODIFY, 0);
     return r;
 }
 
@@ -718,6 +791,8 @@ static int64_t file_lseek(struct kobject *o, int64_t off, int whence) {
 static int file_close(struct kobject *o) {
     struct file *f = (struct file *)o;
     if (f->node) {
+        inotify_event_path(f->path,
+                           f->writable ? IN_CLOSE_WRITE : IN_CLOSE_NOWRITE, 0);
         struct task *t = task_current();
         fs_lock_release(t ? t->pid : 0, fs_node_lock_key(f->node));
         fs_node_released(f->node);
@@ -740,7 +815,9 @@ static int64_t console_write_at(struct kobject *o, const void *ubuf, uint32_t le
         kprintchar(s[i], c->dest);
     }
     {
+        extern void serial_flush(void);
         extern void kprintf_flush_locked(void);
+        if (c->dest != PRINT_SCREEN) serial_flush();
         kprintf_flush_locked();
     }
     kprintf_output_unlock();
@@ -811,6 +888,10 @@ static void tty_serial_reset(void) {
         "\x1b[r"
         "\x1b[?1049l";
     for (size_t i = 0; i < sizeof seq - 1; i++) kprintchar(seq[i], PRINT_SERIAL);
+    {
+        extern void serial_flush(void);
+        serial_flush();
+    }
 }
 
 void fd_tty_task_gone(uint32_t pid) {
@@ -823,6 +904,10 @@ void fd_tty_task_gone(uint32_t pid) {
     bool was_owner = (pid != 0 && keyboard_owner() == pid);
     if (was_owner) keyboard_set_owner(0);
     if (pid != 0 && tty_fg() == pid) tty_set_fg(0);
+    {
+        struct task *dead = pid ? task_find_pid(pid) : NULL;
+        if (dead && dead->pid == dead->sid) tty_release_ctty(dead->sid);
+    }
     preempt_enable();
     if (was_owner) tty_serial_reset();
     task_wake_chan(keyboard_wait_chan());
@@ -995,6 +1080,7 @@ static int console_ioctl(struct kobject *o, unsigned req, uint64_t arg, struct t
             return 0;
         }
         case 0x540E: {
+            if (t->pid != t->sid) return FD_EPERM;
             if (!tty_acquire_ctty(t->sid)) return FD_EPERM;
             keyboard_set_owner(t->pid);
             tty_set_fg(t->pid);
@@ -1091,10 +1177,6 @@ static int fb_ioctl(struct kobject *o, unsigned req, uint64_t arg, struct task *
 
 static int64_t input_read_at(struct kobject *o, void *ubuf, uint32_t len, uint64_t off) {
     (void)off;
-    {
-        extern uint32_t screen_active_id(void);
-        if (screen_active_id() != 0) return 0;
-    }
     if (!ubuf || len < sizeof(struct sys_input_event)) return 0;
     struct input_file *in = (struct input_file *)o;
     struct sys_input_event ev;
@@ -1272,13 +1354,16 @@ int fd_open_dev(struct task *t, uint32_t dev_id, uint32_t oflags, fs_node_t *nod
         case DEVFS_DEV_TTY: {
             if (dev_id == DEVFS_DEV_TTY) {
                 if (!tty_ctty_session() || tty_ctty_session() != t->sid) return FD_ENXIO;
+            } else if (!(oflags & ABI_O_NOCTTY) && t->pid == t->sid) {
+                tty_acquire_ctty(t->sid);
             }
             struct console *c = kmalloc(sizeof(struct console));
             if (!c) return FD_ENOSPC;
-            kobject_init(&c->obj, KOBJ_CONSOLE, FD_RIGHT_READ | FD_RIGHT_WRITE,
+            kobject_init(&c->obj, KOBJ_CONSOLE,
+                         FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_DUP,
                          &tty_duplex_ops);
             c->dest = PRINT_BOTH;
-            int fd = fd_alloc(t, &c->obj, FD_RIGHT_READ | FD_RIGHT_WRITE, 0);
+            int fd = fd_alloc(t, &c->obj, FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_DUP, 0);
             kobject_put(&c->obj);
             return fd;
         }
@@ -1315,9 +1400,9 @@ int fd_open_dev(struct task *t, uint32_t dev_id, uint32_t oflags, fs_node_t *nod
             struct kobject *zv = kmalloc(sizeof(struct kobject));
             if (!zv) return FD_ENOSPC;
             kobject_init(zv, dev_id == DEVFS_DEV_ZERO ? KOBJ_ZERO : KOBJ_NULL,
-                         FD_RIGHT_READ | FD_RIGHT_WRITE,
+                         FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_DUP,
                          dev_id == DEVFS_DEV_ZERO ? &zero_ops : &null_ops);
-            int fd = fd_alloc(t, zv, FD_RIGHT_READ | FD_RIGHT_WRITE, 0);
+            int fd = fd_alloc(t, zv, FD_RIGHT_READ | FD_RIGHT_WRITE | FD_RIGHT_DUP, 0);
             kobject_put(zv);
             return fd;
         }
@@ -1392,12 +1477,16 @@ int fd_open(struct task *t, const char *path, uint32_t oflags, uint32_t mode) {
         if (pr) return pr;
     }
 
+    if ((node.attr & FS_ATTR_FIFO) && !(oflags & FD_OPEN_CREATE)) {
+        uint64_t key = fifo_node_key(node.dev_id, node.cache_key);
+        if (key) return fifo_open_fd(t, key, oflags);
+    }
     if (!node.is_dir && node.ops == devfs_ops()) {
         int r = fd_open_dev(t, node.dev_id, oflags, &node);
         if (r) return r;
         return 0;
     }
-    if (node.is_dir && !(oflags & FD_OPEN_DIR)) return FD_EISDIR;
+    if (!node.is_dir && (oflags & FD_OPEN_DIR)) return FD_ENOTDIR;
     if (node.is_dir && (oflags & FD_OPEN_MODE) != FD_OPEN_READ) return FD_EISDIR;
 
     uint32_t rights = 0;
@@ -1441,5 +1530,6 @@ int fd_open(struct task *t, const char *path, uint32_t oflags, uint32_t mode) {
     kobject_put(&f->obj);
 
     if (fd < 0) return fd;
+    inotify_event_path(path, IN_OPEN, 0);
     return fd;
 }

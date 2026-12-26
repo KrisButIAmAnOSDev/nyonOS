@@ -451,14 +451,6 @@ void kmain(void) {
         uint32_t ncpu = 1;
         struct limine_mp_response *mp = (struct limine_mp_response *)limine_mp_request.response;
 
-        {
-            struct acpi_cpu_info acpus;
-            if (acpi_parse_madt(&acpus, NULL, NULL)) {
-                kprintf(PRINT_SERIAL, "SMP: ACPI reports %u cpus, limine %llu\n",
-                        acpus.count, mp ? (unsigned long long)mp->cpu_count : 0ULL);
-            }
-        }
-
         if (mp) {
             ncpu = (uint32_t)mp->cpu_count;
             if (ncpu > MAX_CPUS) ncpu = MAX_CPUS;
@@ -490,13 +482,7 @@ void kmain(void) {
             }
         }
 
-        kprintf(PRINT_SERIAL, "SMP: limine reports %u cpus, online %u, bsp lapic_id=%u\n",
-                ncpu, cpu_online_count(),
-                (unsigned)lapic_id_read(hhdm_offset + lapic_phys));
-    }
-
-    kprintf(PRINT_SERIAL, "CPU: percpu self=%p id=%u online=%u of %u\n",
-            (void *)cpu_self(), cpu_id(), cpu_online_count(), cpu_count());
+        }
 
     crypto_init();
     syscall_init();
@@ -560,6 +546,7 @@ void kmain(void) {
         kprintf(PRINT_SERIAL, "  no ext2 volume found\n");
     devfs_init();
     proc_init();
+    tmpfs_init();
 
     fs_test();
 
@@ -569,6 +556,16 @@ void kmain(void) {
     kprintf(PRINT_SCREEN, "\x1b[36mkawkaw from deltarune\x1b[0m\n");
     kprintf(PRINT_SERIAL, "ululululululelelleelele uleeelle nyon -another kawkaw\n");
 
+    /* Test builds stage /test/BOOTTEST; normal images boot straight to init. */
+    bool boot_tests;
+    {
+        fs_node_t marker;
+        boot_tests = fs_lookup("/test/BOOTTEST", &marker);
+    }
+    if (!boot_tests)
+        kprintf(PRINT_SERIAL, "BOOT: tests skipped\n");
+
+    if (boot_tests) {
     {
         extern uint8_t user_fault_entry[];
         extern uint8_t user_validate_entry[];
@@ -650,6 +647,17 @@ void kmain(void) {
             timed_test("fd", fd_test);
             timed_test("mm", mm_test);
             timed_test("pipe", pipe_test);
+            timed_test("pyn", python_test);
+            timed_test("ctty", ctty_test);
+            timed_test("svlog", svlog_test);
+            timed_test("xbps", xbps_test);
+            timed_test("tmpfs", tmpfs_test);
+            timed_test("inotify", inotify_test);
+            timed_test("pidfd", pidfd_test);
+            timed_test("tinygl", tinygl_test);
+            timed_test("runsv", runit_test);
+            timed_test("links", links_test);
+            timed_test("login", login_test);
             timed_test("fsw", fswrite_test);
             timed_test("fd2", fd2_test);
             timed_test("mmap", mmap_test);
@@ -672,6 +680,8 @@ void kmain(void) {
             timed_test("pty", pty_test);
             timed_test("gccn", gcc_test);
             timed_test("nano", nano_test);
+            timed_test("fifo", fifo_test);
+            timed_test("osshn", ossh_test);
             timed_test("threads", thread_test);
             timed_test("mlibc", mlibc_hello_test);
         }
@@ -690,18 +700,6 @@ void kmain(void) {
     }
 
     fs_sync();
-
-    {
-        uint32_t n = cpu_count();
-        uint64_t total = 0;
-        for (uint32_t i = 0; i < n; i++) total += cpu_resched_count(i);
-        kprintf(PRINT_SERIAL, "SMP: %llu resched total across %u cpus\n",
-                (unsigned long long)total, n);
-        for (uint32_t i = 0; i < n; i++) {
-            kprintf(PRINT_SERIAL, "SMP: cpu%u resched %llu switches %llu\n", i,
-                    (unsigned long long)cpu_resched_count(i),
-                    (unsigned long long)cpu_switch_count(i));
-        }
     }
 
     shell_run();

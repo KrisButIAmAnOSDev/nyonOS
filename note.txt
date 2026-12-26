@@ -8,3 +8,9 @@ custom variant idea: minimal + readline + VFS_POSIX for a better REPL without ne
 qemu sb16 is broken so idk - DSP v4.5 detected, DMA fires IRQs, but all audio backends (wav/pa/null sink) capture silence. osdev.wiki says qemu >=4.0 sb16 is broken. pc speaker wav capture worked fine though.
 
 remind to make some kind of dirver for some kind of simple gpu and some kind of change the dummy in sdl
+
+tls: use openssl if possible, alternative libressl (currently in use for openssh + python _ssl).
+
+witre your own package manger or just port smth
+
+deltarune: use butterscotch (GameMaker runner, PR #531 SDL software renderer) - put data.win at build/ports/games/data.win, build with PORTS="runit busybox bash xbps butterscotch", run butterscotch /test/butterscotch/data.win. audio still noop, mouse not wired, SDL_Quit skipped (hang).

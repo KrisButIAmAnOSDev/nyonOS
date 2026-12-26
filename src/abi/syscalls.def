@@ -126,6 +126,20 @@
     X(getsockopt   ,  120, int32_t, 5, N(fd,level,optname,(ulong)optval,(ulong)optlen), int fd, int level, int optname, uintptr_t optval, uintptr_t optlen) \
     X(setsockopt   ,  121, int32_t, 5, N(fd,level,optname,(ulong)optval,optlen), int fd, int level, int optname, uintptr_t optval, uint32_t optlen) \
     X(brk          ,  122, int64_t, 1, N((ulong)addr), uint64_t addr) \
+    X(chroot       ,  123, int32_t, 1, N((ulong)path), const char *path) \
+    X(socketpair   ,  124, int32_t, 4, N(domain,type,protocol,(ulong)sv), int domain, int type, int protocol, uintptr_t sv) \
+    X(sendmsg      ,  125, int64_t, 3, N(fd,(ulong)hdr,flags), int fd, uintptr_t hdr, int flags) \
+    X(recvmsg      ,  126, int64_t, 3, N(fd,(ulong)hdr,flags), int fd, uintptr_t hdr, int flags) \
+    X(mknod        ,  127, int32_t, 3, N((ulong)path,mode,dev), const char *path, unsigned mode, unsigned dev) \
+    X(fchdir       ,  128, int32_t, 1, N(fd), int fd) \
+    X(reboot       ,  129, int32_t, 3, N(magic1,magic2,cmd), uint32_t magic1, uint32_t magic2, uint32_t cmd) \
+    X(copy_file_range, 131, int64_t, 6, N(fd_in,(ulong)off_in,fd_out,(ulong)off_out,len,flags), int fd_in, uintptr_t off_in, int fd_out, uintptr_t off_out, uint32_t len, uint32_t flags) \
+    X(openat       ,  132, int64_t, 4, N(dirfd,(ulong)path,flags,mode), int dirfd, uintptr_t path, uint32_t flags, unsigned mode) \
+    X(inotify_init1,  133, int32_t, 1, N(flags), uint32_t flags) \
+    X(inotify_add_watch, 134, int32_t, 3, N(fd,(ulong)path,mask), int fd, uintptr_t path, uint32_t mask) \
+    X(inotify_rm_watch, 135, int32_t, 2, N(fd,wd), int fd, int wd) \
+    X(pidfd_send_signal, 424, int32_t, 4, N(fd,sig,(ulong)info,flags), int fd, int sig, uintptr_t info, uint32_t flags) \
+    X(pidfd_open,  434, int32_t, 2, N(pid,flags), int pid, uint32_t flags) \
     X(console_write,  240, int64_t, 4, N(dest,attr,(ulong)buf,len), unsigned dest, unsigned attr, const void *buf, unsigned len) \
     X(debug_print  ,  241, int64_t, 2, N((ulong)msg,len), const char *msg, unsigned len)
 

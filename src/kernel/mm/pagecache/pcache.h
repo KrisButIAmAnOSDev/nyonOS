@@ -7,8 +7,8 @@
 #include "kernel/mm/vmm/vmm.h"
 #include "kernel/mm/heap/heap.h"
 
-#define PCACHE_MAX_FILES 16
-#define PCACHE_MAX_MAPS 32
+#define PCACHE_MAX_FILES 128
+#define PCACHE_MAX_MAPS 512
 #define PCACHE_MAX_BYTES (16u * 1024u * 1024u)
 
 struct pcache_file {

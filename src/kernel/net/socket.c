@@ -54,6 +54,7 @@ struct nsock {
     uint8_t *rxbuf;
     uint32_t rx_head;
     uint32_t rx_count;
+    struct pbuf *rx_pending;
     bool tcp_listen;
     bool tcp_connect_done;
     bool tcp_closed;
@@ -88,7 +89,7 @@ static void ns_ip_from_word(ip4_addr_t *a, uint32_t w) {
 }
 
 static uint32_t ns_word_from_ip(const ip4_addr_t *a) {
-    return ip4_addr_get_u32(a);
+    return __builtin_bswap32(ip4_addr_get_u32(a));
 }
 
 static void udp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
@@ -168,12 +169,41 @@ static err_t tcp_recv_cb(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
         pbuf_free(p);
         return err;
     }
-    uint32_t total = p->tot_len;
-    for (struct pbuf *q = p; q; q = q->next)
-        ns_rx_push_locked(ns, (const uint8_t *)q->payload, q->len);
+    if (ns->rx_pending) {
+        /* Held bytes precede anything new: queue in order, ack 0.
+         * The drain in ns_read acks these once copied to the ring. */
+        pbuf_cat(ns->rx_pending, p);
+        spin_unlock_irqrestore(&socks_lock, flags);
+        task_wake_chan(&ns->chan);
+        poll_notify();
+        return ERR_OK;
+    }
+    uint32_t total = 0;
+    struct pbuf *q = p;
+    while (q) {
+        uint32_t pushed = ns_rx_push_locked(ns, (const uint8_t *)q->payload, q->len);
+        total += pushed;
+        if (pushed == q->len) {
+            struct pbuf *next = q->next;
+            q->next = NULL;
+            pbuf_free(q);
+            q = next;
+            continue;
+        }
+        if (pushed) {
+            /* Partial node: consume the copied prefix in place,
+             * keep the remainder for the next drain. */
+            q->payload = (uint8_t *)q->payload + pushed;
+            q->len -= (u16_t)pushed;
+            q->tot_len -= (u16_t)pushed;
+            ns->rx_pending = q;
+        } else {
+            ns->rx_pending = q;
+        }
+        break;
+    }
     spin_unlock_irqrestore(&socks_lock, flags);
-    tcp_recved(pcb, (u16_t)total);
-    pbuf_free(p);
+    if (total) tcp_recved(pcb, (u16_t)total);
     task_wake_chan(&ns->chan);
     poll_notify();
     return ERR_OK;
@@ -279,12 +309,44 @@ static int64_t ns_read(struct kobject *o, void *ubuf, uint32_t len, uint64_t off
                 ns->rx_head = (ns->rx_head + n) % NS_TCP_RXBUF;
                 ns->rx_count -= n;
             }
+            uint32_t acked = 0;
+            struct pbuf *pend = ns->rx_pending;
+            if (pend) {
+                struct pbuf *q = pend;
+                while (q) {
+                    uint32_t pushed = ns_rx_push_locked(ns,
+                        (const uint8_t *)q->payload, q->len);
+                    acked += pushed;
+                    if (pushed == q->len) {
+                        struct pbuf *next = q->next;
+                        q->next = NULL;
+                        pbuf_free(q);
+                        q = next;
+                        continue;
+                    }
+                    if (pushed) {
+                        q->payload = (uint8_t *)q->payload + pushed;
+                        q->len -= (u16_t)pushed;
+                        q->tot_len -= (u16_t)pushed;
+                    }
+                    ns->rx_pending = q;
+                    break;
+                }
+                if (!q) ns->rx_pending = NULL;
+            }
+            bool have_data = ns->rx_count > 0;
             spin_unlock_irqrestore(&socks_lock, flags);
+            if (acked && ns->pcb) {
+                net_lock_enter();
+                tcp_recved((struct tcp_pcb *)ns->pcb, (u16_t)acked);
+                net_lock_leave();
+            }
             if (n) {
                 if (!copyout(ubuf, tmp, n)) return FD_EFAULT;
                 return (int64_t)n;
             }
             if (closed) return 0;
+            if (have_data) continue;
             if (task_sig_pending()) return FD_EINTR;
             task_wait(&ns->chan, 0);
         }
@@ -302,8 +364,6 @@ static int64_t ns_write(struct kobject *o, const void *ubuf, uint32_t len, uint6
     struct nsock *ns = ns_of(o);
     if (!ns->connected) return NS_EDESTADDRREQ;
     if (ns->sock_type == NS_TYPE_TCP) {
-        if (!ns->pcb || ns->tcp_closed) return ABI_EPIPE;
-        struct tcp_pcb *pcb = (struct tcp_pcb *)ns->pcb;
         uint32_t sent = 0;
         while (sent < len) {
             uint32_t chunk = len - sent;
@@ -311,16 +371,20 @@ static int64_t ns_write(struct kobject *o, const void *ubuf, uint32_t len, uint6
             uint8_t kbuf[4096];
             if (!copyin(kbuf, (const uint8_t *)ubuf + sent, chunk)) return sent ? (int64_t)sent : FD_EFAULT;
             net_lock_enter();
-            err_t e = tcp_write(pcb, kbuf, (uint16_t)chunk, TCP_WRITE_FLAG_COPY);
-            if (e == ERR_MEM) {
+            struct tcp_pcb *pcb = (struct tcp_pcb *)ns->pcb;
+            if (!pcb || ns->tcp_closed) {
                 net_lock_leave();
+                return sent ? (int64_t)sent : ABI_EPIPE;
+            }
+            err_t e = tcp_write(pcb, kbuf, (uint16_t)chunk, TCP_WRITE_FLAG_COPY);
+            if (e == ERR_OK) tcp_output(pcb);
+            net_lock_leave();
+            if (e == ERR_MEM) {
                 if (task_sig_pending()) return sent ? (int64_t)sent : FD_EINTR;
                 task_wait(&ns->chan, pit_get_ticks() + 50);
                 continue;
             }
-            if (e != ERR_OK) { net_lock_leave(); return sent ? (int64_t)sent : ABI_EPIPE; }
-            tcp_output(pcb);
-            net_lock_leave();
+            if (e != ERR_OK) return sent ? (int64_t)sent : ABI_EPIPE;
             sent += chunk;
         }
         return (int64_t)sent;
@@ -387,6 +451,7 @@ static int ns_close(struct kobject *o) {
         tcp_sent(pcb, NULL);
         tcp_err(pcb, NULL);
         if (tcp_close(pcb) != ERR_OK) tcp_abort(pcb);
+        if (ns->rx_pending) { pbuf_free(ns->rx_pending); ns->rx_pending = NULL; }
         struct nsock *child = ns->accept_head;
         while (child) {
             struct nsock *nx = child->next;
@@ -526,7 +591,13 @@ int net_socket_connect(struct kobject *o, uint32_t ip, uint16_t port) {
         ip4_addr_t a;
         ns_ip_from_word(&a, ip);
         net_lock_enter();
-        udp_connect((struct udp_pcb *)ns->pcb, (const ip_addr_t *)&a, port);
+        struct udp_pcb *pcb = (struct udp_pcb *)ns->pcb;
+        udp_connect(pcb, (const ip_addr_t *)&a, port);
+        if (ip_addr_isany_val(pcb->local_ip)) {
+            struct netif *nif = ip_route(&pcb->local_ip, &a);
+            const ip4_addr_t *lip = nif ? ip4_netif_get_local_ip(nif) : NULL;
+            if (lip) ip4_addr_copy(pcb->local_ip, *lip);
+        }
         net_lock_leave();
     }
     return 0;
@@ -585,22 +656,25 @@ int net_socket_sendto(struct kobject *o, const void *data, uint32_t len,
     struct nsock *ns = ns_of(o);
     if (ns->sock_type == NS_TYPE_TCP) {
         if (!ns->connected || !ns->pcb || ns->tcp_closed) return ABI_EPIPE;
-        struct tcp_pcb *pcb = (struct tcp_pcb *)ns->pcb;
         uint32_t sent = 0;
         while (sent < len) {
             uint32_t chunk = len - sent;
             if (chunk > 4096) chunk = 4096;
             net_lock_enter();
-            err_t e = tcp_write(pcb, (const uint8_t *)data + sent, (uint16_t)chunk, TCP_WRITE_FLAG_COPY);
-            if (e == ERR_MEM) {
+            struct tcp_pcb *pcb = (struct tcp_pcb *)ns->pcb;
+            if (!pcb || ns->tcp_closed) {
                 net_lock_leave();
+                return sent ? (int)sent : ABI_EPIPE;
+            }
+            err_t e = tcp_write(pcb, (const uint8_t *)data + sent, (uint16_t)chunk, TCP_WRITE_FLAG_COPY);
+            if (e == ERR_OK) tcp_output(pcb);
+            net_lock_leave();
+            if (e == ERR_MEM) {
                 if (task_sig_pending()) return sent ? (int)sent : FD_EINTR;
                 task_wait(&ns->chan, pit_get_ticks() + 50);
                 continue;
             }
-            if (e != ERR_OK) { net_lock_leave(); return sent ? (int)sent : ABI_EPIPE; }
-            tcp_output(pcb);
-            net_lock_leave();
+            if (e != ERR_OK) return sent ? (int)sent : ABI_EPIPE;
             sent += chunk;
         }
         return (int)sent;

@@ -52,25 +52,30 @@ static bool pcache_load(struct pcache_file *c) {
     return true;
 }
 
-bool pcache_ensure_page(struct pcache_file *c, uint32_t idx) {
-    if (!c || !c->loaded || !c->phys || idx >= c->npages) return false;
+static bool pcache_present(struct pcache_file *c, uint32_t idx) {
     lock_acquire(LOCK_PCACHE, &pcache_lock);
-    paddr_t existing = c->phys[idx];
+    paddr_t existing = (c->phys && idx < c->npages) ? c->phys[idx] : 0;
     lock_release(LOCK_PCACHE, &pcache_lock);
-    if (existing) return true;
+    return existing != 0;
+}
 
+static bool pcache_install_page(struct pcache_file *c, uint32_t idx, const uint8_t *src) {
     paddr_t p;
     { pmm_set_tag(PMM_TAG_CACHE); bool got = pmm_alloc(&p, 1); pmm_set_tag(PMM_TAG_NONE);
       if (!got) return false; }
     uint8_t *dst = (uint8_t *)(vmm_hhdm_offset + p);
-    memset(dst, 0, PAGE_SIZE);
-    uint64_t off = (uint64_t)idx * PAGE_SIZE;
-    uint64_t left = c->size > off ? c->size - off : 0;
-    if (left) {
-        uint32_t chunk = left > PAGE_SIZE ? PAGE_SIZE : (uint32_t)left;
-        if (!fs_node_read(&c->node, (uint32_t)off, dst, chunk)) {
-            pmm_free(p, 1);
-            return false;
+    if (src) {
+        memcpy(dst, src, PAGE_SIZE);
+    } else {
+        memset(dst, 0, PAGE_SIZE);
+        uint64_t off = (uint64_t)idx * PAGE_SIZE;
+        uint64_t left = c->size > off ? c->size - off : 0;
+        if (left) {
+            uint32_t chunk = left > PAGE_SIZE ? PAGE_SIZE : (uint32_t)left;
+            if (!fs_node_read(&c->node, (uint32_t)off, dst, chunk)) {
+                pmm_free(p, 1);
+                return false;
+            }
         }
     }
 
@@ -78,13 +83,43 @@ bool pcache_ensure_page(struct pcache_file *c, uint32_t idx) {
     if (!c->phys || idx >= c->npages || (c->phys[idx] && c->phys[idx] != p)) {
         bool raced = c->phys && idx < c->npages && c->phys[idx];
         lock_release(LOCK_PCACHE, &pcache_lock);
-        if (raced) { pmm_free(p, 1); return true; }
         pmm_free(p, 1);
-        return false;
+        return raced;
     }
     c->phys[idx] = p;
     lock_release(LOCK_PCACHE, &pcache_lock);
     return true;
+}
+
+/*
+ * Sequential faults dominate file-backed access, so one miss
+ * reads a whole window and faults in the following pages too.
+ */
+bool pcache_ensure_page(struct pcache_file *c, uint32_t idx) {
+    if (!c || !c->loaded || !c->phys || idx >= c->npages) return false;
+    if (pcache_present(c, idx)) return true;
+
+    uint32_t wstart = idx & ~15u;
+    uint32_t wcount = c->npages - wstart;
+    if (wcount > 16) wcount = 16;
+    uint8_t *win = kmalloc((size_t)wcount * PAGE_SIZE);
+    if (win) {
+        memset(win, 0, (size_t)wcount * PAGE_SIZE);
+        uint64_t off = (uint64_t)wstart * PAGE_SIZE;
+        uint64_t left = c->size > off ? c->size - off : 0;
+        uint32_t rlen = left > (uint64_t)wcount * PAGE_SIZE ? wcount * PAGE_SIZE : (uint32_t)left;
+        bool read_ok = !rlen || fs_node_read(&c->node, (uint32_t)off, win, rlen);
+        if (read_ok) {
+            for (uint32_t j = 0; j < wcount; j++) {
+                uint32_t pi = wstart + j;
+                if (!pcache_present(c, pi))
+                    pcache_install_page(c, pi, win + (size_t)j * PAGE_SIZE);
+            }
+        }
+        kfree(win);
+        if (pcache_present(c, idx)) return true;
+    }
+    return pcache_install_page(c, idx, NULL);
 }
 
 struct pcache_file *pcache_acquire(fs_node_t *node) {

@@ -24,6 +24,7 @@
 
 struct task {
     struct isr_frame *frame;
+    struct isr_frame *syscall_frame;
     vaddr_t stack_base;
     vaddr_t stack_top;
     paddr_t user_stack_phys;
@@ -76,8 +77,10 @@ struct task {
     uint64_t it_interval;
     bool it_active;
     const char *name;
+    char comm[16];
     struct fd_table fds;
     char cwd[FD_PATH_MAX];
+    char rootdir[256];
     char *exe_path;
     uint32_t cpu;
     volatile bool running;
@@ -114,6 +117,7 @@ void task_yield(struct isr_frame *frame);
 void task_sig_check(struct task *t, struct isr_frame *frame);
 void smp_resched_handler(struct isr_frame *frame);
 void task_set_init_pid(uint32_t pid);
+void task_force_next_pid(uint32_t pid);
 void task_exit(void);
 void task_exit_code(uint64_t code);
 void task_release_vfork_stack(struct task *t);
@@ -128,7 +132,7 @@ bool task_wait_vfork_child(uint32_t child);
 int task_wait_child(struct task *parent, int32_t want, int32_t *status_out, int32_t options);
 int task_futex_wait(void *chan, uintptr_t uaddr, uint32_t expected, uint64_t deadline);
 void task_wake_chan(void *chan);
-void task_wake_chan_n(void *chan, unsigned count);
+unsigned task_wake_chan_n(void *chan, unsigned count);
 void task_tick(uint64_t now);
 void task_itimer_check(uint64_t now);
 bool task_current_blocked(void);
@@ -139,6 +143,7 @@ struct task *task_current(void);
 struct task *task_find_pid(uint32_t pid);
 struct task *task_at(size_t i);
 void task_set_exe_path(struct task *t, const char *path);
+void task_set_comm(struct task *t, const char *name);
 size_t task_stack_pages_used(void);
 size_t task_count_live(void);
 size_t task_user_frames(void);

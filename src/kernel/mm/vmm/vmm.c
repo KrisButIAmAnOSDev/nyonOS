@@ -16,6 +16,7 @@ static volatile uint64_t shootdown_ack[MAX_CPUS];
 
 void vmm_shootdown_ack(void) {
     uint64_t gen = __atomic_load_n(&shootdown_gen, __ATOMIC_ACQUIRE);
+    cpu_flush_tlb_all();
     __atomic_store_n(&shootdown_ack[cpu_id()], gen, __ATOMIC_RELEASE);
 }
 
@@ -253,10 +254,13 @@ static bool vmm_unmap_in(struct page_table *root, vaddr_t vaddr, size_t pages) {
         invlpg(v);
     }
 
-    reclaim_range(root, vaddr, pages, levels);
-
     lock_release(LOCK_VMM, &vmm_lock);
+
     vmm_tlb_shootdown();
+
+    lock_acquire(LOCK_VMM, &vmm_lock);
+    reclaim_range(root, vaddr, pages, levels);
+    lock_release(LOCK_VMM, &vmm_lock);
     return true;
 }
 
@@ -507,6 +511,7 @@ bool vmm_range_present_in(struct page_table *root, vaddr_t addr, size_t len) {
         uint64_t *entry = walk_page_table(root, v, levels, false, 0);
         if (!entry) return false;
         if (!(*entry & PAGE_PRESENT)) return false;
+        if (!(*entry & PAGE_USER)) return false;
     }
 
     return true;
@@ -555,10 +560,13 @@ bool vmm_unmap_keep(struct page_table *root, vaddr_t vaddr, size_t pages) {
         invlpg(v);
     }
 
-    reclaim_range(root, vaddr, pages, levels);
-
     lock_release(LOCK_VMM, &vmm_lock);
+
     vmm_tlb_shootdown();
+
+    lock_acquire(LOCK_VMM, &vmm_lock);
+    reclaim_range(root, vaddr, pages, levels);
+    lock_release(LOCK_VMM, &vmm_lock);
     return true;
 }
 
@@ -767,11 +775,19 @@ void vmm_destroy_address_space(struct page_table *pml4) {
 
     paddr_t *frames = count ? kmalloc(sizeof(paddr_t) * count) : NULL;
     uint64_t *flags = count ? kmalloc(sizeof(uint64_t) * count) : NULL;
+    if (count && (!frames || !flags)) {
+        if (frames) kfree(frames);
+        if (flags) kfree(flags);
+        kprintf(PRINT_SERIAL, "VMM: address space release deferred (no memory)\n");
+        return;
+    }
     struct destroy_frames d = { .phys = frames, .flags = flags, .n = 0, .cap = count };
 
     lock_acquire(LOCK_VMM, &vmm_lock);
 
     size_t stranded = 0;
+    struct page_table *free_tables[256];
+    size_t free_n = 0;
     for (size_t i = 0; i < 256; i++) {
         uint64_t entry = pml4->entries[i];
         if (!(entry & PAGE_PRESENT)) continue;
@@ -784,7 +800,7 @@ void vmm_destroy_address_space(struct page_table *pml4) {
             continue;
         }
 
-        table_free(table, levels - 1);
+        free_tables[free_n++] = table;
         pml4->entries[i] = 0;
         invlpg((vaddr_t)i << level_shift(levels));
     }
@@ -793,13 +809,14 @@ void vmm_destroy_address_space(struct page_table *pml4) {
 
     vmm_tlb_shootdown();
 
-    uint32_t freed = 0;
+    for (size_t i = 0; i < free_n; i++)
+        table_free(free_tables[i], levels - 1);
+
     for (size_t j = 0; j < d.n; j++) {
         if (d.flags[j] & PAGE_SHAREDREF) {
             if (pmm_unshare_ref(d.phys[j])) pmm_free(d.phys[j], 1);
         } else if (d.flags[j] & PAGE_OWNED) {
             pmm_free(d.phys[j], 1);
-            freed++;
         }
     }
     if (frames) kfree(frames);
@@ -811,5 +828,4 @@ void vmm_destroy_address_space(struct page_table *pml4) {
         pmm_free((paddr_t)((uint64_t)pml4 - vmm_hhdm_offset), 1);
     }
 
-    if (freed) kprintf(PRINT_SERIAL, "VMM: address space released, %u frame(s) reclaimed\n", (unsigned)freed);
 }

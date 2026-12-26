@@ -639,7 +639,7 @@ static bool ata_dma(uint16_t base, uint8_t sel_head, int channel, bool writing,
                 break;
             }
             spins++;
-            if (spins <= 5000)
+            if (spins <= 64)
                 poll_backoff(spins);
             else
                 task_wait_epoch(&ata_dma_chan, deadline, seen);

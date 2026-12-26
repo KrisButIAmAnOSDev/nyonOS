@@ -791,6 +791,16 @@ user_zfd_entry:
     lea rdi, [rip + path_dir]
     mov rsi, O_RDONLY
     syscall
+    test rax, rax
+    js .fail_eisdir
+    mov r15, rax
+    mov rax, SYS_CLOSE
+    mov rdi, r15
+    syscall
+    mov rax, SYS_OPEN
+    lea rdi, [rip + path_dir]
+    mov rsi, O_WRONLY
+    syscall
     cmp rax, EISDIR
     jne .fail_eisdir
     PASS 13

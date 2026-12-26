@@ -2,14 +2,27 @@
 set -e
 cd "$(dirname "$0")"
 
+LIMINE_DIR="$PWD/build/limine-binary"
+TC="${NYONOS_TOOLCHAIN:-$PWD/../nyonos-toolchain}"
+
+# Ports are opt-in (Makefile PORTS=).
+NYONOS_PORTS=${NYONOS_PORTS:-"runit busybox bash"}
+have_port() {
+    case " $NYONOS_PORTS " in
+        *" $1 "*) return 0 ;;
+        *) [ "$NYONOS_PORTS" = "all" ] && return 0; return 1 ;;
+    esac
+}
+
 # Download and build Limine only if not already available
-if [ ! -x "/tmp/limine-binary/limine" ]; then
+if [ ! -x "$LIMINE_DIR/limine" ]; then
     echo "Downloading and building Limine..."
-    cd /tmp
+    mkdir -p build
+    cd build
     rm -rf limine-binary limine-binary.tar.gz
     curl -fL -o limine-binary.tar.gz https://github.com/Limine-Bootloader/Limine/releases/latest/download/limine-binary.tar.gz
     gunzip < limine-binary.tar.gz | tar -xf -
-    make -C /tmp/limine-binary 2>/dev/null
+    make -C limine-binary 2>/dev/null
     cd -
 fi
 
@@ -30,17 +43,17 @@ sgdisk --clear \
     -n 3:$ROOT_START:$ROOT_END -t 3:8300 \
     nyonOS.img > /dev/null
 
-awk 'BEGIN{printf "that my jarona"; for(i=0;i<2986;i++) printf "."}' > /tmp/nyonos-fs-test.txt
-printf 'inner payload\n' > /tmp/nyonos-fs-inner.txt
+awk 'BEGIN{printf "that my jarona"; for(i=0;i<2986;i++) printf "."}' > build/nyonos-fs-test.txt
+printf 'inner payload\n' > build/nyonos-fs-inner.txt
 
 EXT2_MB=${EXT2_MB:-512}
 EXT2_STAGE=build/ext2-stage
 
 rm -rf "$EXT2_STAGE" build/ext2.img
-mkdir -p "$EXT2_STAGE/BIN" "$EXT2_STAGE/usr/share/terminfo" "$EXT2_STAGE/usr/lib" "$EXT2_STAGE/lib" "$EXT2_STAGE/SHM" "$EXT2_STAGE/test/SUB" "$EXT2_STAGE/test/docs" "$EXT2_STAGE/test/empty" "$EXT2_STAGE/etc" "$EXT2_STAGE/root" "$EXT2_STAGE/tmp"
+mkdir -p "$EXT2_STAGE/BIN" "$EXT2_STAGE/usr/share/terminfo" "$EXT2_STAGE/usr/lib" "$EXT2_STAGE/lib" "$EXT2_STAGE/test/SUB" "$EXT2_STAGE/test/docs" "$EXT2_STAGE/test/empty" "$EXT2_STAGE/etc" "$EXT2_STAGE/root" "$EXT2_STAGE/tmp" "$EXT2_STAGE/run" "$EXT2_STAGE/var/empty" "$EXT2_STAGE/var/log"
 chmod 1777 "$EXT2_STAGE/tmp"
 
-MLIBC_LIBDIR=${NYONOS_MLIBC_LIBDIR:-/home/quan/kawkaw/nyonos-toolchain/sysroot/usr/local/lib}
+MLIBC_LIBDIR=${NYONOS_MLIBC_LIBDIR:-$TC/sysroot/usr/local/lib}
 if [ -f "$MLIBC_LIBDIR/ld.so" ] && [ -f "$MLIBC_LIBDIR/libc.so" ]; then
     cp "$MLIBC_LIBDIR/ld.so" "$EXT2_STAGE/usr/lib/ld.so"
     cp "$MLIBC_LIBDIR/ld.so" "$EXT2_STAGE/lib/ld.so"
@@ -64,9 +77,9 @@ fi
 cat > "$EXT2_STAGE/etc/os-release" <<'EOF'
 NAME="nyonOS"
 ID=nyonos
-PRETTY_NAME="nyonOS 26.0"
-VERSION_ID="26.0"
-VERSION="26.0"
+PRETTY_NAME="nyonOS 26.2"
+VERSION_ID="26.2"
+VERSION="26.2"
 HOME_URL="https://github.com/kawkaw/nyonOS"
 ANSI_COLOR="38;2;255;150;200"
 EOF
@@ -83,10 +96,11 @@ cat > "$EXT2_STAGE/etc/passwd" <<'EOF'
 root:x:0:0:root:/root:/BIN/bash
 nyon:x:1000:1000:nyon:/:/BIN/bash
 testuser:x:1001:1001:testuser:/:/BIN/bash
+sshd:x:74:74:Privilege separated SSH:/var/empty:/BIN/false
 EOF
 
 printf '/BIN/bash\n' > "$EXT2_STAGE/etc/shells"
-printf 'root:x:0:\nnyon:x:1000:\ntestuser:x:1001:\n' > "$EXT2_STAGE/etc/group"
+printf 'root:x:0:\nnyon:x:1000:\ntestuser:x:1001:\nsshd:x:74:\n' > "$EXT2_STAGE/etc/group"
 printf 'nyonos\n' > "$EXT2_STAGE/etc/machine-id"
 
 cat > "$EXT2_STAGE/etc/accounts" <<'EOF'
@@ -94,12 +108,16 @@ root:root
 nyon:nyon123
 testuser:testpass
 EOF
+chmod 600 "$EXT2_STAGE/etc/accounts"
 
-cp /tmp/nyonos-fs-test.txt "$EXT2_STAGE/test/TEST.TXT"
-cp /tmp/nyonos-fs-inner.txt "$EXT2_STAGE/test/SUB/INNER.TXT"
+cp build/nyonos-fs-test.txt "$EXT2_STAGE/test/TEST.TXT"
+cp build/nyonos-fs-inner.txt "$EXT2_STAGE/test/SUB/INNER.TXT"
 printf 'hello from ext2\nsecond line\n' > "$EXT2_STAGE/test/hello.txt"
 printf '#!/BIN/BASH\necho SHELLSCRIPT: shebang works\necho SHELLSCRIPT: arg was $1\n' > "$EXT2_STAGE/test/TEST.SH"
 chmod +x "$EXT2_STAGE/test/TEST.SH"
+if [ "${BOOT_TESTS:-0}" = "1" ]; then
+    : > "$EXT2_STAGE/test/BOOTTEST"
+fi
 printf 'nested file content\n' > "$EXT2_STAGE/test/docs/nested.txt"
 printf 'deep\n' > "$EXT2_STAGE/test/docs/deep.txt"
 head -c 200000 /dev/urandom > "$EXT2_STAGE/test/big.bin"
@@ -132,6 +150,56 @@ if [ -f src/user/bin/gcctest ]; then
 fi
 if [ -f src/user/bin/nanotest ]; then
     PROGRAMS="$PROGRAMS nanotest"
+fi
+if [ -f src/user/bin/pythontest ]; then
+    PROGRAMS="$PROGRAMS pythontest"
+fi
+if [ -f src/user/bin/osstest ]; then
+    PROGRAMS="$PROGRAMS osstest"
+fi
+if [ -f src/user/bin/fifotest ]; then
+    PROGRAMS="$PROGRAMS fifotest"
+fi
+if [ -f src/user/bin/runittest ]; then
+    PROGRAMS="$PROGRAMS runittest"
+fi
+if [ -f src/user/bin/cttytest ]; then
+    PROGRAMS="$PROGRAMS cttytest"
+fi
+if [ -f src/user/bin/linkstest ]; then
+    PROGRAMS="$PROGRAMS linkstest"
+fi
+for pw in reboot poweroff halt shutdown; do
+    if [ -f "src/user/bin/$pw" ]; then
+        PROGRAMS="$PROGRAMS $pw"
+    fi
+done
+if [ -f src/user/bin/svlogtest ]; then
+    PROGRAMS="$PROGRAMS svlogtest"
+fi
+if [ -f src/user/bin/logdaemon ]; then
+    PROGRAMS="$PROGRAMS logdaemon"
+fi
+if [ -f src/user/bin/xbpstest ]; then
+    PROGRAMS="$PROGRAMS xbpstest"
+fi
+if [ -f src/user/bin/tmpfstest ]; then
+    PROGRAMS="$PROGRAMS tmpfstest"
+fi
+if [ -f src/user/bin/inotifytest ]; then
+    PROGRAMS="$PROGRAMS inotifytest"
+fi
+if [ -f src/user/bin/pidfdtest ]; then
+    PROGRAMS="$PROGRAMS pidfdtest"
+fi
+if [ -d build/xbps-repo ]; then
+    mkdir -p "$EXT2_STAGE/test/xbpsrepo"
+    cp build/xbps-repo/hello-1.0_1.x86_64.xbps \
+       build/xbps-repo/hello-1.0_1.x86_64.xbps.sig2 \
+       build/xbps-repo/x86_64-repodata \
+       build/xbps-repo/seed-key.plist \
+       build/xbps-repo/keyfile-name.txt \
+       "$EXT2_STAGE/test/xbpsrepo/"
 fi
 if [ -f src/user/bin/cpptest ]; then
     PROGRAMS="$PROGRAMS cpptest"
@@ -166,15 +234,38 @@ fi
 if [ -f src/user/bin/ztest ]; then
     PROGRAMS="$PROGRAMS ztest"
 fi
+if [ -f src/user/bin/tinygltest ]; then
+    PROGRAMS="$PROGRAMS tinygltest"
+fi
+if [ -f src/user/bin/tinygldemo ]; then
+    PROGRAMS="$PROGRAMS tinygldemo"
+fi
 if [ -f src/user/bin/playfile ]; then
     PROGRAMS="$PROGRAMS playfile"
 fi
 if [ -f tools/libz.so ]; then
     cp tools/libz.so "$EXT2_STAGE/usr/lib/libz.so"
 fi
-if [ -f tools/libSDL2.so ]; then
+if { have_port sdl || have_port butterscotch; } && [ -f tools/libSDL2.so ]; then
     cp tools/libSDL2.so "$EXT2_STAGE/usr/lib/libSDL2.so"
     ln -sf libSDL2.so "$EXT2_STAGE/usr/lib/libSDL2-2.0.so.0"
+fi
+if have_port butterscotch && [ -x tools/butterscotch-nyonhost/usr/local/bin/butterscotch ]; then
+    mkdir -p "$EXT2_STAGE/usr/local/bin"
+    cp tools/butterscotch-nyonhost/usr/local/bin/butterscotch "$EXT2_STAGE/usr/local/bin/"
+    if [ -f tools/butterscotch-nyonhost/usr/local/share/licenses/butterscotch/LICENSE ]; then
+        mkdir -p "$EXT2_STAGE/usr/local/share/licenses/butterscotch"
+        cp tools/butterscotch-nyonhost/usr/local/share/licenses/butterscotch/LICENSE \
+            "$EXT2_STAGE/usr/local/share/licenses/butterscotch/"
+    fi
+    if [ -f build/ports/games/data.win ]; then
+        mkdir -p "$EXT2_STAGE/test/butterscotch"
+        cp build/ports/games/data.win "$EXT2_STAGE/test/butterscotch/data.win"
+    fi
+fi
+if have_port tinygl && [ -d tools/tinygl-nyonhost/usr/local ]; then
+    mkdir -p "$EXT2_STAGE/usr/local"
+    cp -r tools/tinygl-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
 fi
 if [ -f src/user/bin/audiotest ]; then
     PROGRAMS="$PROGRAMS audiotest"
@@ -264,7 +355,7 @@ if [ -z "$BB_BIN" ] && [ -f ../busybox/busybox ]; then
     BB_BIN=../busybox/busybox
 fi
 
-if [ -n "$BB_BIN" ] && [ -f "$BB_BIN" ]; then
+if have_port busybox && [ -n "$BB_BIN" ] && [ -f "$BB_BIN" ]; then
     cp "$BB_BIN" "$EXT2_STAGE/BIN/busybox"
     BB_APPLETS="basename cat whoami cksum clear cmp comm cp cut date dd diff dirname du echo env expand expr false find grep head hexdump hostname id install kill ln ls md5sum mkdir mktemp more mv nl od ping printf printenv ps pwd readlink rev rm rmdir sed seq sha256sum shred sleep sort split stat sync tac tail tee test timeout touch tr true uname unexpand uniq wc which xargs yes"
     for applet in $BB_APPLETS; do
@@ -272,7 +363,7 @@ if [ -n "$BB_BIN" ] && [ -f "$BB_BIN" ]; then
     done
 fi
 
-if [ -f ../bash/bash ]; then
+if have_port bash && [ -f ../bash/bash ]; then
     cp ../bash/bash "$EXT2_STAGE/BIN/bash"
     cp ../bash/bash "$EXT2_STAGE/BIN/BASH"
 fi
@@ -282,7 +373,7 @@ if [ -z "$NANO_BIN" ] && [ -f tools/nano.bin ]; then
     NANO_BIN=tools/nano.bin
 fi
 
-if [ -n "$NANO_BIN" ] && [ -f "$NANO_BIN" ]; then
+if have_port nano && [ -n "$NANO_BIN" ] && [ -f "$NANO_BIN" ]; then
     cp "$NANO_BIN" "$EXT2_STAGE/BIN/nano"
     cp "$NANO_BIN" "$EXT2_STAGE/BIN/NANO"
 fi
@@ -291,24 +382,92 @@ FASTFETCH_BIN=$NYONOS_FASTFETCH
 if [ -z "$FASTFETCH_BIN" ] && [ -f tools/fastfetch.bin ]; then
     FASTFETCH_BIN=tools/fastfetch.bin
 fi
-if [ -n "$FASTFETCH_BIN" ] && [ -f "$FASTFETCH_BIN" ]; then
+if have_port fastfetch && [ -n "$FASTFETCH_BIN" ] && [ -f "$FASTFETCH_BIN" ]; then
     cp "$FASTFETCH_BIN" "$EXT2_STAGE/BIN/fastfetch"
-else
-    echo "fastfetch: no binary found, /BIN/FASTFETCH will be missing" >&2
 fi
 
-for db in dropbear dropbearkey dbclient dropbearconvert; do
-    if [ -f tools/$db.bin ]; then
-        cp tools/$db.bin "$EXT2_STAGE/BIN/$db"
-    fi
-done
+if have_port dropbear; then
+    for db in dropbear dropbearkey dbclient dropbearconvert; do
+        if [ -f tools/$db.bin ]; then
+            cp tools/$db.bin "$EXT2_STAGE/BIN/$db"
+        fi
+    done
+fi
 
-if [ -d tools/gcc-nyonhost/usr/local ]; then
+if have_port gcc && [ -d tools/gcc-nyonhost/usr/local ]; then
     mkdir -p "$EXT2_STAGE/usr/local"
     cp -r tools/gcc-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
 fi
 
-if [ -f tools/lua.bin ]; then
+if have_port cpython && [ -d tools/cpython-nyonhost/usr/local ]; then
+    mkdir -p "$EXT2_STAGE/usr/local"
+    cp -r tools/cpython-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
+fi
+
+if have_port openssh && [ -d tools/openssh-nyonhost/usr/local ]; then
+    mkdir -p "$EXT2_STAGE/usr/local"
+    cp -r tools/openssh-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
+fi
+
+if [ -f build/ports/libressl-nyonhost/inst/usr/local/bin/openssl ]; then
+    mkdir -p "$EXT2_STAGE/usr/local/bin"
+    cp build/ports/libressl-nyonhost/inst/usr/local/bin/openssl "$EXT2_STAGE/usr/local/bin/openssl"
+fi
+
+if have_port links && [ -d tools/links-nyonhost/usr/local ]; then
+    mkdir -p "$EXT2_STAGE/usr/local"
+    cp -r tools/links-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
+fi
+
+if have_port xbps && [ -d tools/xbps-nyonhost/usr/local ]; then
+    mkdir -p "$EXT2_STAGE/usr/local"
+    cp -r tools/xbps-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
+    if [ -f "$EXT2_STAGE/usr/local/share/xbps.d/00-repository-main.conf" ]; then
+        echo "# nyonOS: no default repository configured" \
+            > "$EXT2_STAGE/usr/local/share/xbps.d/00-repository-main.conf"
+    fi
+    mkdir -p "$EXT2_STAGE/usr/local/etc/xbps.d"
+fi
+
+if have_port runit && [ -d tools/runit-nyonhost/usr/local ]; then
+    mkdir -p "$EXT2_STAGE/usr/local"
+    cp -r tools/runit-nyonhost/usr/local/. "$EXT2_STAGE/usr/local/"
+    if [ -f "$EXT2_STAGE/usr/local/bin/runit" ]; then
+        if [ -f "$EXT2_STAGE/BIN/init" ]; then
+            cp "$EXT2_STAGE/BIN/init" "$EXT2_STAGE/BIN/init.old"
+        fi
+        cp "$EXT2_STAGE/usr/local/bin/runit" "$EXT2_STAGE/BIN/init"
+    fi
+    if [ -f "$EXT2_STAGE/usr/local/bin/runit-init" ]; then
+        cp "$EXT2_STAGE/usr/local/bin/runit-init" "$EXT2_STAGE/BIN/runit-init"
+    fi
+    mkdir -p "$EXT2_STAGE/etc/runit" "$EXT2_STAGE/service/login"
+    cat > "$EXT2_STAGE/etc/runit/1" <<'EOF'
+#!/BIN/BASH
+PATH=/usr/local/bin:/usr/local/sbin:/BIN:/usr/bin
+export PATH
+true
+EOF
+    cat > "$EXT2_STAGE/etc/runit/2" <<'EOF'
+#!/BIN/BASH
+PATH=/usr/local/bin:/usr/local/sbin:/BIN:/usr/bin
+export PATH
+exec /usr/local/bin/runsvdir /service
+EOF
+    cat > "$EXT2_STAGE/etc/runit/3" <<'EOF'
+#!/BIN/BASH
+exit 0
+EOF
+    cat > "$EXT2_STAGE/service/login/run" <<'EOF'
+#!/BIN/BASH
+/BIN/sleep 1
+exec /BIN/login
+EOF
+    chmod 755 "$EXT2_STAGE/etc/runit/1" "$EXT2_STAGE/etc/runit/2" "$EXT2_STAGE/etc/runit/3" \
+        "$EXT2_STAGE/service/login/run"
+fi
+
+if have_port lua && [ -f tools/lua.bin ]; then
     cp tools/lua.bin "$EXT2_STAGE/BIN/lua"
 fi
 
@@ -349,8 +508,8 @@ ASEOF
     fi
     if [ -f build/ports/nyon.mp3 ]; then
         cp build/ports/nyon.mp3 "$EXT2_STAGE/test/nyon.mp3"
-    elif [ -f /home/quan/Downloads/nyon.mp3 ]; then
-        cp /home/quan/Downloads/nyon.mp3 "$EXT2_STAGE/test/nyon.mp3"
+    elif [ -f "$HOME/Downloads/nyon.mp3" ]; then
+        cp "$HOME/Downloads/nyon.mp3" "$EXT2_STAGE/test/nyon.mp3"
     fi
     cat > "$EXT2_STAGE/test/Makefile" <<'MKEOF'
 all: gmhello
@@ -386,7 +545,7 @@ echo "=== DONE ==="
 SHEOF
 fi
 
-if [ -f tools/micropython.bin ]; then
+if have_port micropython && [ -f tools/micropython.bin ]; then
     cp tools/micropython.bin "$EXT2_STAGE/BIN/micropython"
     cat > "$EXT2_STAGE/test/mptest.py" <<'PYEOF'
 x = [i * i for i in range(10)]
@@ -406,11 +565,11 @@ print("class:", A(42).get())
 PYEOF
 fi
 
-if [ -f tools/gnumake.bin ]; then
+if have_port gnumake && [ -f tools/gnumake.bin ]; then
     cp tools/gnumake.bin "$EXT2_STAGE/BIN/gmake"
 fi
 
-if [ -f tools/tcc.bin ]; then
+if have_port tcc && [ -f tools/tcc.bin ]; then
     cp tools/tcc.bin "$EXT2_STAGE/BIN/tcc"
     mkdir -p "$EXT2_STAGE/usr/lib/tcc/include" "$EXT2_STAGE/usr/include"
     if [ -d build/ports/tcc/include ]; then
@@ -418,8 +577,8 @@ if [ -f tools/tcc.bin ]; then
         cp build/ports/tcc/include/*.h "$EXT2_STAGE/usr/include/"
     fi
     mkdir -p "$EXT2_STAGE/usr/lib/tcc"
-    if [ -f /home/quan/kawkaw/tcc-bootstrap/libtcc1.a ]; then
-        cp /home/quan/kawkaw/tcc-bootstrap/libtcc1.a "$EXT2_STAGE/usr/lib/tcc/libtcc1.a"
+    if [ -f "$PWD/../tcc-bootstrap/libtcc1.a" ]; then
+        cp "$PWD/../tcc-bootstrap/libtcc1.a" "$EXT2_STAGE/usr/lib/tcc/libtcc1.a"
     fi
     printf '#include <stdio.h>\nint main(void){printf("tcc + libc hello\\n");return 0;}\n' > "$EXT2_STAGE/test/hello_tcc.c"
     cat > "$EXT2_STAGE/test/tcctest.c" <<'CEOF'
@@ -467,7 +626,9 @@ int main(void){
 }
 CEOF
     mkdir -p "$EXT2_STAGE/usr/include"
-    cp -r /home/quan/kawkaw/nyonos-toolchain/sysroot/usr/include/. "$EXT2_STAGE/usr/include/"
+    if [ -d "$TC/sysroot/usr/include" ]; then
+        cp -r "$TC/sysroot/usr/include/." "$EXT2_STAGE/usr/include/"
+    fi
     if [ -f build/tcc-compat/tccdefs.h ]; then
         cp build/tcc-compat/tccdefs.h "$EXT2_STAGE/usr/include/tccdefs.h"
     fi
@@ -475,10 +636,10 @@ CEOF
         [ -f "build/ports/tcc/$o" ] && cp "build/ports/tcc/$o" "$EXT2_STAGE/usr/lib/tcc/$o"
     done
     for o in crt1.o crti.o crtn.o; do
-        if [ -f "/home/quan/kawkaw/nyonos-toolchain/sysroot/usr/lib/$o" ]; then
-            cp "/home/quan/kawkaw/nyonos-toolchain/sysroot/usr/lib/$o" "$EXT2_STAGE/usr/lib/$o"
-        elif [ -f "/home/quan/kawkaw/nyonos-toolchain/toolchain16/lib/gcc/x86_64-nyonos/16.2.0/$o" ]; then
-            cp "/home/quan/kawkaw/nyonos-toolchain/toolchain16/lib/gcc/x86_64-nyonos/16.2.0/$o" "$EXT2_STAGE/usr/lib/$o"
+        if [ -f "$TC/sysroot/usr/lib/$o" ]; then
+            cp "$TC/sysroot/usr/lib/$o" "$EXT2_STAGE/usr/lib/$o"
+        elif [ -f "$TC/toolchain16/lib/gcc/x86_64-nyonos/16.2.0/$o" ]; then
+            cp "$TC/toolchain16/lib/gcc/x86_64-nyonos/16.2.0/$o" "$EXT2_STAGE/usr/lib/$o"
         fi
     done
 fi
@@ -497,6 +658,13 @@ mke2fs -q -t ext2 -b 1024 -I 128 -d "$EXT2_STAGE" \
     -O ^resize_inode,^dir_index,^filetype,^ext_attr,^sparse_super,^large_file,^huge_file,^dir_nlink,^extra_isize,^metadata_csum,^orphan_file,^64bit,^has_journal \
     build/ext2.img 2>/dev/null || mke2fs -q -t ext2 -b 1024 -I 128 -d "$EXT2_STAGE" build/ext2.img
 
+if command -v debugfs >/dev/null 2>&1; then
+    debugfs -w -R 'set_inode_field /var/empty uid 0' build/ext2.img >/dev/null 2>&1 || true
+    debugfs -w -R 'set_inode_field /var/empty gid 0' build/ext2.img >/dev/null 2>&1 || true
+    debugfs -w -R 'set_inode_field /root uid 0' build/ext2.img >/dev/null 2>&1 || true
+    debugfs -w -R 'set_inode_field /root gid 0' build/ext2.img >/dev/null 2>&1 || true
+fi
+
 dd if=build/ext2.img of=nyonOS.img bs=512 seek=$ROOT_START conv=notrunc status=none
 
 mformat -i nyonOS.img@@2M -h 64 -s 32 ::
@@ -506,14 +674,14 @@ mcopy -i nyonOS.img@@2M bin/nyonOS ::/boot/
 mcopy -i nyonOS.img@@2M limine.cfg ::/boot/limine/limine.conf
 mcopy -i nyonOS.img@@2M limine.cfg ::/limine/limine.conf
 mcopy -i nyonOS.img@@2M limine.cfg ::/boot/limine.conf
-mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/boot/limine/
-mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/boot/
-mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/limine/
-mcopy -i nyonOS.img@@2M /tmp/limine-binary/limine-bios.sys ::/
-mcopy -i nyonOS.img@@2M /tmp/limine-binary/BOOTX64.EFI ::/EFI/BOOT/
-mcopy -i nyonOS.img@@2M /tmp/limine-binary/BOOTIA32.EFI ::/EFI/BOOT/
+mcopy -i nyonOS.img@@2M $LIMINE_DIR/limine-bios.sys ::/boot/limine/
+mcopy -i nyonOS.img@@2M $LIMINE_DIR/limine-bios.sys ::/boot/
+mcopy -i nyonOS.img@@2M $LIMINE_DIR/limine-bios.sys ::/limine/
+mcopy -i nyonOS.img@@2M $LIMINE_DIR/limine-bios.sys ::/
+mcopy -i nyonOS.img@@2M $LIMINE_DIR/BOOTX64.EFI ::/EFI/BOOT/
+mcopy -i nyonOS.img@@2M $LIMINE_DIR/BOOTIA32.EFI ::/EFI/BOOT/
 
-/tmp/limine-binary/limine bios-install nyonOS.img 1
+$LIMINE_DIR/limine bios-install nyonOS.img 1
 
 echo "=== Build Complete ==="
 echo "Boot with: qemu-system-x86_64 -drive format=raw,file=nyonOS.img"

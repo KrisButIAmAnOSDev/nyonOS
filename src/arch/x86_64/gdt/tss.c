@@ -7,13 +7,15 @@
 
 static struct tss tss[MAX_CPUS];
 
+#define TSS_STACK_PAGES 4
+
 static uint64_t alloc_stack_top(uint64_t hhdm_offset) {
     paddr_t p;
-    if (!pmm_alloc(&p, 1)) {
+    if (!pmm_alloc(&p, TSS_STACK_PAGES)) {
         kprintf(PRINT_SERIAL, "TSS: out of memory allocating stack\n");
         for (;;) __asm__ volatile("hlt");
     }
-    return hhdm_offset + p + PAGE_SIZE;
+    return hhdm_offset + p + TSS_STACK_PAGES * PAGE_SIZE;
 }
 
 void tss_init(uint64_t hhdm_offset, uint32_t id) {

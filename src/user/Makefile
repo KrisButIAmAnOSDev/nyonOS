@@ -1,11 +1,13 @@
+TC_ROOT ?= $(abspath $(CURDIR)/../../../nyonos-toolchain)
+
 MLIBC_CC = $(NYONOS_MLIBC_CC)
 MLIBC_LD = $(NYONOS_MLIBC_LD)
-MLIBC_LIBC ?= /home/quan/kawkaw/nyonos-toolchain/sysroot/usr/lib/libc.a
+MLIBC_LIBC ?= $(TC_ROOT)/sysroot/usr/lib/libc.a
 MLIBC_BIN_DIR = $(patsubst %/,%,$(dir $(MLIBC_CC)))
 MLIBC_LD_LINK = obj/ldlink/ld
 MLIBC_CC_RUN = $(MLIBC_CC) -B$(abspath $(MLIBC_LD_LINK))
 
-DYN_SYSROOT = /home/quan/kawkaw/nyonos-toolchain/sysroot
+DYN_SYSROOT ?= $(TC_ROOT)/sysroot
 DYN_FLAGS = --sysroot=$(DYN_SYSROOT) -Wl,-dynamic-linker,/usr/lib/ld.so -Wl,-rpath,/usr/lib -L$(DYN_SYSROOT)/usr/local/lib
 
 .DEFAULT_GOAL := all
@@ -20,7 +22,7 @@ USER_LDFLAGS = -nostdlib -static-pie -pie -z noexecstack -T user.ld
 BINS = bin/hello bin/fdtest bin/mmtest bin/forktest bin/pipetest bin/fstest bin/fd2test bin/evtest bin/fbtest bin/devtest
 
 ifneq ($(NYONOS_MLIBC_CC),)
-BINS += bin/thrkill bin/sdldemo bin/sdlcube bin/screentest2 bin/screentest bin/gfxtest bin/sdltest bin/bc bin/ztest bin/audiotest bin/cpptest bin/chmodtest bin/who bin/dsotest bin/shmtest bin/nstest bin/tlstest2 bin/demandtest bin/init bin/login bin/permtest bin/dltest bin/dynhello libtest.so bin/mmaptest bin/procfstest bin/mhello bin/sdtest bin/thrtest bin/clktest bin/proctest bin/exectest bin/fdprobe bin/sigtest bin/systest bin/asynctest bin/tlstest bin/tcptest bin/sshtest bin/ptytest bin/gcctest bin/nanotest
+BINS += bin/thrkill bin/sdldemo bin/sdlcube bin/screentest2 bin/screentest bin/gfxtest bin/sdltest bin/bc bin/ztest bin/audiotest bin/cpptest bin/chmodtest bin/who bin/dsotest bin/shmtest bin/nstest bin/tlstest2 bin/demandtest bin/init bin/login bin/permtest bin/dltest bin/dynhello libtest.so bin/mmaptest bin/procfstest bin/mhello bin/sdtest bin/thrtest bin/clktest bin/proctest bin/exectest bin/fdprobe bin/sigtest bin/systest bin/asynctest bin/tlstest bin/tcptest bin/sshtest bin/ptytest bin/gcctest bin/nanotest bin/pythontest bin/osstest bin/fifotest bin/runittest bin/cttytest bin/linkstest bin/reboot bin/poweroff bin/halt bin/shutdown bin/svlogtest bin/logdaemon bin/xbpstest bin/tmpfstest bin/inotifytest bin/pidfdtest bin/tinygltest bin/tinygldemo
 endif
 
 -include $(BINS:=.o)
@@ -66,6 +68,54 @@ bin/nanotest: nanotest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
 
+bin/pythontest: pythontest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/osstest: osstest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc -lcrypt
+
+bin/fifotest: fifotest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/runittest: runittest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/cttytest: cttytest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/linkstest: linkstest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/reboot bin/poweroff bin/halt bin/shutdown: powerctl.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/svlogtest: svlogtest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/logdaemon: logdaemon.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/xbpstest: xbpstest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/tmpfstest: tmpfstest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+bin/inotifytest: inotifytest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
 bin/dltest: dltest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -I$(CURDIR)/../abi -s $< -o $@ -lc
@@ -86,7 +136,7 @@ bin/gfxtest: gfxtest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
 
-NYONOS_CC_ALL = /home/quan/kawkaw/nyonos-toolchain/toolchain-all/bin/x86_64-nyonos-gcc
+NYONOS_CC_ALL = $(TC_ROOT)/toolchain-all/bin/x86_64-nyonos-gcc
 
 bin/thrkill: thrkill.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
@@ -115,7 +165,19 @@ bin/ztest: ztest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
 	mkdir -p "$(dir $@)"
 	bash $(CURDIR)/../../tools/build_zlib.sh > /dev/null 2>&1
 
-NYONOS_CXX = /home/quan/kawkaw/nyonos-toolchain/toolchain-all/bin/x86_64-nyonos-g++
+bin/tinygltest: tinygltest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	bash $(CURDIR)/../../tools/build_tinygl.sh > /dev/null 2>&1
+
+bin/tinygldemo: tinygldemo.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	bash $(CURDIR)/../../tools/build_tinygl.sh > /dev/null 2>&1
+
+bin/pidfdtest: pidfdtest.c $(MLIBC_LD) $(MLIBC_LIBC) $(MLIBC_LD_LINK)
+	mkdir -p "$(dir $@)"
+	$(MLIBC_CC_RUN) $(DYN_FLAGS) -s $< -o $@ -lc
+
+NYONOS_CXX = $(TC_ROOT)/toolchain-all/bin/x86_64-nyonos-g++
 NYONOS_CXX_STRIP = $(MLIBC_BIN_DIR)/x86_64-nyonos-strip
 
 bin/cpptest: cpptest.cpp $(MLIBC_LD_LINK)

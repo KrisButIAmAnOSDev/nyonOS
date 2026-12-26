@@ -5,6 +5,7 @@
 #include "kernel/mm/pagecache/pcache.h"
 #include "kernel/multitask/task.h"
 #include "kernel/mm/heap/heap.h"
+#include "kernel/fd/inotify.h"
 
 #include "kernel/lib/string.h"
 #include "kernel/lib/string.h"
@@ -306,7 +307,10 @@ int vfs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, ui
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops || !ops->create) return ABI_ENOENT;
     int r = ops->create(path + strip, out, mode, uid, gid);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(path, IN_CREATE, 0);
+    }
     return r;
 }
 
@@ -317,7 +321,10 @@ int vfs_mkdir(const char *path, fs_node_t *out) {
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops || !ops->mkdir) return ABI_ENOENT;
     int r = ops->mkdir(path + strip, out);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(path, IN_CREATE | IN_ISDIR, 0);
+    }
     return r;
 }
 
@@ -328,7 +335,10 @@ int vfs_unlink(const char *path) {
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops || !ops->unlink) return ABI_ENOENT;
     int r = ops->unlink(path + strip);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(path, IN_DELETE | IN_DELETE_SELF, 0);
+    }
     return r;
 }
 
@@ -339,7 +349,10 @@ int vfs_rmdir(const char *path) {
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops || !ops->rmdir) return ABI_ENOENT;
     int r = ops->rmdir(path + strip);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(path, IN_DELETE | IN_DELETE_SELF | IN_ISDIR, 0);
+    }
     return r;
 }
 
@@ -350,7 +363,10 @@ int vfs_utimens(const char *path, int64_t atime, int64_t mtime) {
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops || !ops->utimens) return ABI_EROFS;
     int r = ops->utimens(path + strip, atime, mtime);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(path, IN_ATTRIB, 0);
+    }
     return r;
 }
 
@@ -370,7 +386,10 @@ int vfs_link(const char *oldpath, const char *newpath) {
     int strip = vfs_mount_for(newpath, &ops);
     if (strip < 0 || !ops || !ops->link) return ABI_EXDEV;
     int r = ops->link(oldpath, newpath + strip);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(newpath, IN_CREATE, 0);
+    }
     return r;
 }
 
@@ -385,8 +404,19 @@ int vfs_rename(const char *oldpath, const char *newpath) {
     int nstrip = vfs_mount_for(newpath, &nops);
     if (ostrip < 0 || nstrip < 0 || !ops || !ops->rename) return ABI_EXDEV;
     if (ops != nops) return ABI_EXDEV;
+    bool is_dir = false;
+    fs_node_t onode;
+    if (fs_lookup(oldpath, &onode)) is_dir = onode.is_dir;
+    uint32_t cookie = inotify_next_cookie();
     int r = ops->rename(oldpath + ostrip, newpath + nstrip);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(oldpath,
+                           IN_MOVED_FROM | IN_MOVE_SELF |
+                           (is_dir ? IN_ISDIR : 0), cookie);
+        inotify_event_path(newpath,
+                           IN_MOVED_TO | (is_dir ? IN_ISDIR : 0), cookie);
+    }
     return r;
 }
 
@@ -399,7 +429,10 @@ int vfs_chown(const char *path, int uid, int gid) {
     fs_node_t node;
     if (!ops->lookup(path + strip, &node)) return ABI_ENOENT;
     int r = ops->chown(&node, uid, gid);
-    if (r == 0) vfs_path_flush();
+    if (r == 0) {
+        vfs_path_flush();
+        inotify_event_path(path, IN_ATTRIB, 0);
+    }
     return r;
 }
 
@@ -413,6 +446,19 @@ int vfs_node_chown(fs_node_t *node, int uid, int gid) {
 int vfs_statfs(fs_statfs_t *out) {
     if (!out) return ABI_EINVAL;
     memset(out, 0, sizeof(*out));
+    if (vfs_default_ops && vfs_default_ops->statfs) return vfs_default_ops->statfs(out);
+    return ABI_ENOSYS;
+}
+
+int vfs_statfs_at(const char *path, fs_statfs_t *out) {
+    if (!out) return ABI_EINVAL;
+    memset(out, 0, sizeof(*out));
+    if (path) {
+        const struct fs_ops *ops = NULL;
+        int strip = vfs_mount_for(path, &ops);
+        if (strip > 0 && ops && ops->statfs) return ops->statfs(out);
+        if (strip < 0) return ABI_ENOENT;
+    }
     if (vfs_default_ops && vfs_default_ops->statfs) return vfs_default_ops->statfs(out);
     return ABI_ENOSYS;
 }
@@ -507,6 +553,10 @@ int fs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uin
     return vfs_create(path, out, mode, uid, gid);
 }
 
+int fs_mkfifo(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid) {
+    return vfs_create(path, out, (mode & 07777) | 0x1000u, uid, gid);
+}
+
 int fs_mkdir(const char *path, fs_node_t *out) {
     return vfs_mkdir(path, out);
 }
@@ -595,7 +645,9 @@ int vfs_symlink(const char *target, const char *path) {
     const struct fs_ops *ops = NULL;
     int strip = vfs_mount_for(path, &ops);
     if (strip < 0 || !ops || !ops->symlink) return ABI_EOPNOTSUPP;
-    return ops->symlink(target, path + strip, NULL);
+    int r = ops->symlink(target, path + strip, NULL);
+    if (r == 0) inotify_event_path(path, IN_CREATE, 0);
+    return r;
 }
 
 int fs_symlink(const char *target, const char *path) {

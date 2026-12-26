@@ -4,7 +4,7 @@ set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
 SRC="$ROOT/build/ports/tcc"
-UPSTREAM="${NYONOS_TCC_SRC:-/home/quan/kawkaw/tcc-bootstrap/tinycc-mob}"
+UPSTREAM="${NYONOS_TCC_SRC:-$ROOT/../tcc-bootstrap/tinycc-mob}"
 BIN="$HERE/tcc.bin"
 TOOLCHAIN="${NYONOS_TOOLCHAIN:-$ROOT/../nyonos-toolchain/toolchain16}"
 SYSROOT="${NYONOS_SYSROOT:-$ROOT/../nyonos-toolchain/sysroot}"

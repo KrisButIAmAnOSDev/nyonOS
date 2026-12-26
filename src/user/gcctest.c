@@ -58,7 +58,7 @@ int main(void) {
         fclose(f);
     }
 
-    char *envp[] = { "PATH=/usr/local/bin:/BIN:/usr/bin", "TMPDIR=/test/gccwork/tmp", NULL };
+    char *envp[] = { "PATH=/usr/local/bin:/BIN:/usr/bin", "TMPDIR=/tmp", NULL };
     char *gargv[] = { "/usr/local/bin/x86_64-nyonos-gcc", "-v",
                       "/test/gccwork/hello.c", "-o", "/test/gccwork/hello", NULL };
     int rc = run_capture(gargv[0], gargv, envp, "/test/gccwork/gcc.log");

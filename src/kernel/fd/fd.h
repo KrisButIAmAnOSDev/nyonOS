@@ -83,6 +83,9 @@
 #define KOBJ_SOCKET  14
 #define KOBJ_PTY_MASTER 15
 #define KOBJ_PTY_SLAVE  16
+#define KOBJ_SOCKETPAIR 17
+#define KOBJ_INOTIFY 18
+#define KOBJ_PIDFD   19
 
 struct task;
 struct kobject;
@@ -189,6 +192,8 @@ bool fd_uses_user_bufs(struct task *t, int fd);
 void poll_notify(void);
 void *poll_chan(void);
 
+int64_t fd_copy_file_range(struct task *t, int fd_in, int64_t *off_in,
+                           int fd_out, int64_t *off_out, uint32_t len);
 int64_t fd_read(struct task *t, int fd, void *ubuf, uint32_t len);
 int64_t fd_write(struct task *t, int fd, const void *ubuf, uint32_t len);
 int64_t fd_lseek(struct task *t, int fd, int64_t off, int whence);

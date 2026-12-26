@@ -24,8 +24,8 @@ if [ ! -f "$SRC/configure" ]; then
         https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz
     tar xzf "$ROOT/build/ports/make-4.4.1.tar.gz" -C "$ROOT/build/ports"
     mv "$ROOT/build/ports/make-4.4.1" "$SRC" 2>/dev/null || true
-    cp /home/quan/kawkaw/nyonos-toolchain/src/binutils-2.39/config.sub "$SRC/build-aux/config.sub"
-    cp /home/quan/kawkaw/nyonos-toolchain/src/binutils-2.39/config.guess "$SRC/build-aux/config.guess"
+    cp "$ROOT/../nyonos-toolchain/src/binutils-2.39/config.sub" "$SRC/build-aux/config.sub"
+    cp "$ROOT/../nyonos-toolchain/src/binutils-2.39/config.guess" "$SRC/build-aux/config.guess"
 fi
 
 BUILD="$SRC/build-nyon"

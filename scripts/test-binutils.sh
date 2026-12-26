@@ -1,5 +1,6 @@
 #!/bin/bash
-TC=/home/quan/kawkaw/nyonos-toolchain
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TC="${NYONOS_TOOLCHAIN:-$HERE/../../nyonos-toolchain}"
 export PATH="$TC/toolchain/usr/bin:$PATH"
 
 if ! command -v x86_64-nyonos-as >/dev/null; then

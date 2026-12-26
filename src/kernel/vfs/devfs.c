@@ -4,6 +4,7 @@
 #include "kernel/mm/vmm/vmm.h"
 #include "kernel/uaccess/uaccess.h"
 #include "kernel/fd/pty.h"
+#include "abi/abi.h"
 
 #define DEVFS_MAX_ENTRIES 16
 
@@ -12,25 +13,29 @@ typedef struct {
     uint32_t dev_id;
     bool is_dir;
     uint64_t size;
+    uint32_t mode;
+    uint32_t uid;
+    uint32_t gid;
 } devfs_entry_t;
 
-static const devfs_entry_t devfs_root_entries[] = {
-    { "FB0", DEVFS_DEV_FB0, false, 0 },
-    { "ZERO", DEVFS_DEV_ZERO, false, 0 },
-    { "NULL", DEVFS_DEV_NULL, false, 0 },
-    { "CONSOLE", DEVFS_DEV_CONSOLE, false, 0 },
-    { "TTY0", DEVFS_DEV_TTY0, false, 0 },
-    { "TTY", DEVFS_DEV_TTY, false, 0 },
-    { "RANDOM", DEVFS_DEV_RANDOM, false, 0 },
-    { "URANDOM", DEVFS_DEV_URANDOM, false, 0 },
-    { "PCM0", DEVFS_DEV_PCM0, false, 0 },
-    { "INPUT", DEVFS_DEV_INPUT_DIR, true, 0 },
-    { "PTMX", DEVFS_DEV_PTMX, false, 0 },
-    { "PTS", DEVFS_DEV_PTS_DIR, true, 0 },
+static devfs_entry_t devfs_root_entries[] = {
+    { "FB0", DEVFS_DEV_FB0, false, 0, 0600, 0, 0 },
+    { "ZERO", DEVFS_DEV_ZERO, false, 0, 0666, 0, 0 },
+    { "NULL", DEVFS_DEV_NULL, false, 0, 0666, 0, 0 },
+    { "CONSOLE", DEVFS_DEV_CONSOLE, false, 0, 0600, 0, 0 },
+    { "TTY0", DEVFS_DEV_TTY0, false, 0, 0600, 0, 0 },
+    { "TTY", DEVFS_DEV_TTY, false, 0, 0666, 0, 0 },
+    { "RANDOM", DEVFS_DEV_RANDOM, false, 0, 0666, 0, 0 },
+    { "URANDOM", DEVFS_DEV_URANDOM, false, 0, 0666, 0, 0 },
+    { "PCM0", DEVFS_DEV_PCM0, false, 0, 0666, 0, 0 },
+    { "INPUT", DEVFS_DEV_INPUT_DIR, true, 0, 0755, 0, 0 },
+    { "PTMX", DEVFS_DEV_PTMX, false, 0, 0666, 0, 0 },
+    { "PTS", DEVFS_DEV_PTS_DIR, true, 0, 0755, 0, 0 },
+    { "SHM", DEVFS_DEV_SHM_DIR, true, 0, 0755, 0, 0 },
 };
 
-static const devfs_entry_t devfs_input_entries[] = {
-    { "EVENT0", DEVFS_DEV_EVENT0, false, 0 },
+static devfs_entry_t devfs_input_entries[] = {
+    { "EVENT0", DEVFS_DEV_EVENT0, false, 0, 0600, 0, 0 },
 };
 
 static void devfs_fill(fs_node_t *out, const devfs_entry_t *e) {
@@ -45,17 +50,17 @@ static void devfs_fill(fs_node_t *out, const devfs_entry_t *e) {
     out->dir_index = 0;
     out->ops = devfs_ops();
     out->dev_id = e->dev_id;
-    out->mode = e->is_dir ? 0755 : 0666;
-    out->uid = 0;
-    out->gid = 0;
+    out->mode = e->mode;
+    out->uid = e->uid;
+    out->gid = e->gid;
     out->mode_valid = true;
     out->cache_key = 0;
 }
 
-static const devfs_entry_t *devfs_table(const fs_node_t *dir, uint32_t *n_out) {
+static devfs_entry_t *devfs_table(const fs_node_t *dir, uint32_t *n_out) {
     if (!dir || !dir->is_dir) return NULL;
     if (dir->is_root) {
-        *n_out = 12;
+        *n_out = 13;
         return devfs_root_entries;
     }
     if (dir->dev_id == DEVFS_DEV_INPUT_DIR) {
@@ -73,7 +78,7 @@ static bool devfs_find(const fs_node_t *dir, const char *name, fs_node_t *out) {
     if (!dir || !out) return false;
 
     uint32_t n;
-    const devfs_entry_t *tab = devfs_table(dir, &n);
+    devfs_entry_t *tab = devfs_table(dir, &n);
     if (!tab) return false;
 
     for (uint32_t i = 0; i < n; i++) {
@@ -108,13 +113,16 @@ static bool devfs_iterate(const fs_node_t *dir, uint32_t index, fs_node_t *out) 
         e.dev_id = DEVFS_DEV_PTS_SLAVE;
         e.is_dir = false;
         e.size = 0;
+        e.mode = 0666;
+        e.uid = 0;
+        e.gid = 0;
         devfs_fill(out, &e);
         out->cluster = idx;
         return true;
     }
 
     uint32_t n;
-    const devfs_entry_t *tab = devfs_table(dir, &n);
+    devfs_entry_t *tab = devfs_table(dir, &n);
     if (!tab) return false;
 
     if (index >= n) return false;
@@ -240,13 +248,31 @@ static int devfs_write(fs_node_t *node, uint32_t offset, const void *buf, uint32
     }
 }
 
+static devfs_entry_t *devfs_entry_by_id(uint32_t dev_id) {
+    for (uint32_t i = 0; i < 13; i++)
+        if (devfs_root_entries[i].dev_id == dev_id) return &devfs_root_entries[i];
+    for (uint32_t i = 0; i < 1; i++)
+        if (devfs_input_entries[i].dev_id == dev_id) return &devfs_input_entries[i];
+    return NULL;
+}
+
 static int devfs_chmod(fs_node_t *node, uint32_t mode) {
-    (void)node; (void)mode;
+    if (!node) return ABI_EINVAL;
+    devfs_entry_t *e = devfs_entry_by_id(node->dev_id);
+    if (!e) return ABI_EINVAL;
+    e->mode = mode & 07777u;
+    node->mode = e->mode;
     return 0;
 }
 
 static int devfs_chown(fs_node_t *node, int uid, int gid) {
-    (void)node; (void)uid; (void)gid;
+    if (!node) return ABI_EINVAL;
+    devfs_entry_t *e = devfs_entry_by_id(node->dev_id);
+    if (!e) return ABI_EINVAL;
+    if (uid >= 0) e->uid = (uint32_t)uid;
+    if (gid >= 0) e->gid = (uint32_t)gid;
+    node->uid = e->uid;
+    node->gid = e->gid;
     return 0;
 }
 

@@ -995,6 +995,7 @@ void kprintf(uint32_t attr, const char *fmt, ...) {
     kvprintf(attr, fmt, args);
     va_end(args);
 
+    if (attr_flags(attr) != PRINT_SCREEN) serial_flush();
     if (attr_flags(attr) != PRINT_SERIAL) kprintf_flush_locked();
     kprintf_output_unlock();
 }

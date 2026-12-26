@@ -5,6 +5,7 @@
 .global isr_stub_syscall
 .type isr_stub_syscall,@function
 isr_stub_syscall:
+    cld
     push 0
     push 0x80
     test qword ptr [rsp + 24], 3

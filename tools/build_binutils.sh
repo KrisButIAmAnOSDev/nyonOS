@@ -3,7 +3,7 @@ set -e
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
-SRCROOT="${NYONOS_BINUTILS_SRC:-/home/quan/kawkaw/nyonos-toolchain/src/binutils-2.39}"
+SRCROOT="${NYONOS_BINUTILS_SRC:-$ROOT/../nyonos-toolchain/src/binutils-2.39}"
 BUILD="$SRCROOT/build-native"
 DEST="$ROOT/build/binutils-native"
 TOOLCHAIN="${NYONOS_TOOLCHAIN:-$ROOT/../nyonos-toolchain/toolchain16}"

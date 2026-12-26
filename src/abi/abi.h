@@ -77,6 +77,32 @@ struct sys_sigaction {
     uint64_t mask;
 };
 
+struct sys_iovec {
+    void *base;
+    uint64_t len;
+};
+
+struct sys_msghdr {
+    void *name;
+    uint32_t namelen;
+    uint32_t pad0;
+    struct sys_iovec *iov;
+    int32_t iovlen;
+    uint32_t pad1;
+    void *control;
+    uint32_t controllen;
+    uint32_t pad2;
+    int32_t flags;
+    uint32_t pad3;
+};
+
+struct sys_cmsghdr {
+    uint32_t len;
+    uint32_t pad;
+    int32_t level;
+    int32_t type;
+};
+
 struct sys_input_event {
     uint64_t sec;
     uint64_t nsec;
@@ -114,6 +140,7 @@ struct sys_fb {
 #define ABI_O_DIRECTORY 0x10000
 #define ABI_O_NONBLOCK  0x800
 #define ABI_O_APPEND    0x400
+#define ABI_O_NOCTTY    0x100
 #define ABI_O_CLOEXEC   0x80000
 
 #define ABI_PRINT_NONE 3
@@ -146,7 +173,17 @@ struct sys_stat {
     uint32_t uid;
     uint32_t gid;
     uint32_t pad;
+    int64_t atime;
+    int64_t mtime;
+    int64_t ctime;
     char name[ABI_MAX_NAME];
+};
+
+struct sys_inotify_event {
+    int32_t wd;
+    uint32_t mask;
+    uint32_t cookie;
+    uint32_t len;
 };
 
 struct sys_statfs {
@@ -327,6 +364,11 @@ struct sys_flock {
 #define ABI_AT_PAGESZ  6
 #define ABI_AT_BASE    7
 #define ABI_AT_ENTRY   9
+#define ABI_AT_UID     11
+#define ABI_AT_EUID    12
+#define ABI_AT_GID     13
+#define ABI_AT_EGID    14
+#define ABI_AT_SECURE  23
 #define ABI_AT_RANDOM  25
 
 #include "syscalls.def"

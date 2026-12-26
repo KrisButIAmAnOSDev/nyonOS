@@ -44,6 +44,9 @@ typedef struct {
     uint32_t uid;
     uint32_t gid;
     bool mode_valid;
+    int64_t atime;
+    int64_t mtime;
+    int64_t ctime;
 } fs_node_t;
 
 typedef struct {
@@ -93,6 +96,7 @@ int fs_node_write(fs_node_t *node, uint32_t offset, const void *buf, uint32_t le
 int fs_node_truncate(fs_node_t *node);
 int fs_node_resize(fs_node_t *node, uint32_t size);
 int fs_create(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid);
+int fs_mkfifo(const char *path, fs_node_t *out, uint32_t mode, uint32_t uid, uint32_t gid);
 int fs_mkdir(const char *path, fs_node_t *out);
 int fs_unlink(const char *path);
 int fs_rmdir(const char *path);
@@ -135,11 +139,14 @@ int vfs_rename(const char *oldpath, const char *newpath);
 int vfs_chown(const char *path, int uid, int gid);
 int vfs_node_chown(fs_node_t *node, int uid, int gid);
 int vfs_statfs(fs_statfs_t *out);
+int vfs_statfs_at(const char *path, fs_statfs_t *out);
 
 bool devfs_init(void);
 bool proc_init(void);
+bool tmpfs_init(void);
 const struct fs_ops *proc_ops(void);
 const struct fs_ops *devfs_ops(void);
+
 
 #define DEVFS_DEV_FB0   1
 #define DEVFS_DEV_EVENT0 2
@@ -155,5 +162,6 @@ const struct fs_ops *devfs_ops(void);
 #define DEVFS_DEV_PTMX      12
 #define DEVFS_DEV_PTS_DIR   13
 #define DEVFS_DEV_PTS_SLAVE 14
+#define DEVFS_DEV_SHM_DIR   15
 
 #endif

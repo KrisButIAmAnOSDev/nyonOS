@@ -25,8 +25,10 @@ void pit_handler(struct isr_frame *frame) {
     {
         extern void rtl8139_poll(void);
         extern void net_poll(uint64_t ticks);
+        extern void serial_rx_poll(void);
         rtl8139_poll();
         net_poll(pit_ticks);
+        serial_rx_poll();
     }
     task_tick(pit_ticks);
     timerfd_tick(pit_ticks);

@@ -22,6 +22,7 @@
 #define FS_ATTR_LFN       0x0F
 #define FS_ATTR_ARCHIVE   0x20
 #define FS_ATTR_SYMLINK   0x40
+#define FS_ATTR_FIFO      0x80
 
 typedef struct {
     block_device_t *dev;

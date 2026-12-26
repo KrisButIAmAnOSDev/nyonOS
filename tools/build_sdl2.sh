@@ -58,5 +58,8 @@ cp "$LIB" "$HERE/libSDL2.so"
 cp "$LIB" "$SYSROOT/usr/local/lib/libSDL2.so"
 cp -r "$SRC/include/SDL".h "$SYSROOT/usr/local/include/"
 cp "$BUILD/include/SDL_config.h" "$SYSROOT/usr/local/include/SDL_config.h"
+mkdir -p "$SYSROOT/usr/local/include/SDL2"
+cp -r "$SRC/include/SDL".h "$SYSROOT/usr/local/include/SDL2/"
+cp "$BUILD/include/SDL_config.h" "$SYSROOT/usr/local/include/SDL2/SDL_config.h"
 
 echo "built $HERE/libSDL2.so"

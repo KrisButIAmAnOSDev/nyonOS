@@ -1,4 +1,5 @@
 #include "serial.h"
+#include "drivers/keyboard/keyboard.h"
 #include "kernel/sync/preempt.h"
 #include "kernel/sync/sync.h"
 
@@ -32,23 +33,68 @@ static int serial_wait_tx(void) {
     return 0;
 }
 
+static char tx_buf[64];
+static int tx_len;
+
+static void serial_flush_locked(void) {
+    int i = 0;
+    while (i < tx_len) {
+        if (!serial_wait_tx()) break;
+        int budget = 14;
+        while (i < tx_len && budget > 0) {
+            char c = tx_buf[i++];
+            if (c == '\n') {
+                outb(0x3F8, '\r');
+                budget--;
+            }
+            outb(0x3F8, (uint8_t)c);
+            budget--;
+        }
+    }
+    tx_len = 0;
+}
+
+void serial_flush(void) {
+    uint64_t flags;
+    spin_lock_irqsave(&serial_lock, &flags);
+    serial_flush_locked();
+    spin_unlock_irqrestore(&serial_lock, flags);
+}
+
+/*
+ * Host serial input feeds the console tty input queue only, the
+ * same path as PS/2 keys. It never reaches PTY slaves or any
+ * other terminal. CR is delivered as NL and a following LF is
+ * swallowed so pasted CRLF text does not create empty lines.
+ */
+void serial_rx_poll(void) {
+    static bool prev_cr;
+
+    for (int i = 0; i < 32; i++) {
+        if (!(inb(0x3FD) & 1)) return;
+        uint8_t c = inb(0x3F8);
+
+        if (c == '\r') {
+            keyboard_inject_char('\n');
+            prev_cr = true;
+            continue;
+        }
+        if (c == '\n' && prev_cr) {
+            prev_cr = false;
+            continue;
+        }
+        prev_cr = false;
+        keyboard_inject_char((char)c);
+    }
+}
+
 void serial_putchar(char c) {
     uint64_t flags;
     spin_lock_irqsave(&serial_lock, &flags);
 
-    if (c == '\n') {
-        if (!serial_wait_tx()) {
-            spin_unlock_irqrestore(&serial_lock, flags);
-            return;
-        }
-        outb(0x3F8, '\r');
-    }
-
-    if (!serial_wait_tx()) {
-        spin_unlock_irqrestore(&serial_lock, flags);
-        return;
-    }
-    outb(0x3F8, (uint8_t)c);
+    tx_buf[tx_len++] = c;
+    if (tx_len >= (int)sizeof tx_buf)
+        serial_flush_locked();
 
     spin_unlock_irqrestore(&serial_lock, flags);
 }

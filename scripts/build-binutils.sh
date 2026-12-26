@@ -1,7 +1,8 @@
 #!/bin/bash
 set -e
 
-TC=/home/quan/kawkaw/nyonos-toolchain
+HERE="$(cd "$(dirname "$0")" && pwd)"
+TC="${NYONOS_TOOLCHAIN:-$HERE/../../nyonos-toolchain}"
 export PATH="$TC/toolchain/usr/bin:$PATH"
 
 cd "$TC/src/binutils-2.39/build"

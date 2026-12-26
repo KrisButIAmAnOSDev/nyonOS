@@ -26,14 +26,22 @@ void vmspace_free(struct vmspace *vs) {
 }
 
 bool vm_protect(struct vmspace *vs, vaddr_t addr, size_t pages, uint8_t prot) {
-    if (!vs) return false;
+    if (!vs || pages == 0) return false;
+    if (prot & ~(VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXEC)) return false;
+    if ((prot & VM_PROT_WRITE) && !(prot & VM_PROT_READ)) return false;
+    if ((prot & VM_PROT_WRITE) && (prot & VM_PROT_EXEC)) return false;
     vaddr_t end = addr + pages * PAGE_SIZE;
+    if (end < addr) return false;
     bool any = false;
     preempt_disable();
     for (size_t i = 0; i < vs->region_count; i++) {
         struct vm_region *r = &vs->regions[i];
         if (end <= r->start || addr >= r->end) continue;
         if (prot & ~r->maxprot) { preempt_enable(); return false; }
+    }
+    for (size_t i = 0; i < vs->region_count; i++) {
+        struct vm_region *r = &vs->regions[i];
+        if (end <= r->start || addr >= r->end) continue;
         r->prot = prot;
         any = true;
     }
@@ -71,7 +79,7 @@ struct vmspace *vm_create(void) {
 
 struct vmspace *vm_ref(struct vmspace *vs) {
     if (!vs) return NULL;
-    vs->refcount++;
+    __atomic_add_fetch(&vs->refcount, 1, __ATOMIC_ACQ_REL);
     return vs;
 }
 
@@ -109,7 +117,7 @@ void vm_free_range(struct vmspace *vs, vaddr_t start, vaddr_t end) {
 
 void vm_destroy(struct vmspace *vs) {
     if (!vs) return;
-    if (--vs->refcount > 0) return;
+    if (__atomic_sub_fetch(&vs->refcount, 1, __ATOMIC_ACQ_REL) > 0) return;
 
     for (size_t i = 0; i < vs->region_count; i++) {
         struct vm_region *r = &vs->regions[i];
@@ -137,9 +145,9 @@ int vm_region_add(struct vmspace *vs, vaddr_t start, vaddr_t end, uint8_t prot, 
         if (start < r->end && r->start < end) return -1;
     }
 
-    preempt_disable();
+    spin_lock(&vs->lock);
     struct vm_region *slot = region_slot(vs);
-    if (!slot) { preempt_enable(); return -1; }
+    if (!slot) { spin_unlock(&vs->lock); return -1; }
 
     slot->start = start;
     slot->end = end;
@@ -148,28 +156,28 @@ int vm_region_add(struct vmspace *vs, vaddr_t start, vaddr_t end, uint8_t prot, 
     slot->backing = backing;
     slot->mapped = true;
     slot->demand = false;
-    preempt_enable();
+    spin_unlock(&vs->lock);
     return 0;
 }
 
 bool vm_region_remove(struct vmspace *vs, vaddr_t start, vaddr_t end) {
     if (!vs) return false;
-    preempt_disable();
+    spin_lock(&vs->lock);
     for (size_t i = 0; i < vs->region_count; i++) {
         struct vm_region *r = &vs->regions[i];
         if (r->start == start && r->end == end) {
             vs->regions[i] = vs->regions[--vs->region_count];
-            preempt_enable();
+            spin_unlock(&vs->lock);
             return true;
         }
     }
-    preempt_enable();
+    spin_unlock(&vs->lock);
     return false;
 }
 
 int vm_region_remove_range(struct vmspace *vs, vaddr_t start, vaddr_t end) {
     if (!vs || start >= end) return -1;
-    preempt_disable();
+    spin_lock(&vs->lock);
     for (size_t i = 0; i < vs->region_count;) {
         struct vm_region *r = &vs->regions[i];
         if (end <= r->start || start >= r->end) { i++; continue; }
@@ -178,7 +186,7 @@ int vm_region_remove_range(struct vmspace *vs, vaddr_t start, vaddr_t end) {
             continue;
         }
         if (start > r->start && end < r->end) {
-            if (vs->region_count >= VM_MAX_REGIONS) { preempt_enable(); return -1; }
+            if (vs->region_count >= VM_MAX_REGIONS) { spin_unlock(&vs->lock); return -1; }
             struct vm_region tail = *r;
             tail.start = end;
             r->end = start;
@@ -189,7 +197,7 @@ int vm_region_remove_range(struct vmspace *vs, vaddr_t start, vaddr_t end) {
         if (start > r->start) { r->end = start; i++; }
         else { r->start = end; i++; }
     }
-    preempt_enable();
+    spin_unlock(&vs->lock);
     return 0;
 }
 
@@ -299,7 +307,7 @@ bool vm_fault_demand(struct vmspace *vs, vaddr_t addr) {
     memset((void *)(vmm_hhdm_offset + phys), 0, PAGE_SIZE);
     if (!vm_commit(vs, page, phys, 1, reg->prot, true)) {
         pmm_free(phys, 1);
-        return false;
+        return (vmm_query_in(vs->pml4, page) & PAGE_PRESENT) != 0;
     }
     return true;
 }

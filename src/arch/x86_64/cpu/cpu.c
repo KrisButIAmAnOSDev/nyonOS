@@ -291,6 +291,17 @@ void cpu_flush_pcid(void) {
     __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
 }
 
+void cpu_flush_tlb_all(void) {
+    uint64_t cr4;
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    if (cr4 & (1ULL << 7)) {
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4 & ~(1ULL << 7)) : "memory");
+        __asm__ volatile("mov %0, %%cr4" : : "r"(cr4) : "memory");
+    } else {
+        cpu_flush_pcid();
+    }
+}
+
 struct percpu *cpu_self(void) {
     if (!gs_ready) return &percpu_table[0];
 
@@ -369,6 +380,7 @@ void percpu_copy_begin(void) {
 void percpu_copy_end(void) {
     struct percpu *s = cpu_self();
     s->copy_active = false;
+    s->copy_abort = 0;
 }
 
 void percpu_copy_abort_set(void) {

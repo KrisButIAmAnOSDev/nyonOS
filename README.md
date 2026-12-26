@@ -23,6 +23,7 @@ super unstable not usable half-baked shitty x86_64 hobby os
 - **fastfetch** - well worth sayin my agent did the patch file and patch for me (MIT)
 - **busybox** — user-provided applets (GPL-2.0-only)
 - **nano** — user-provided text editor (GPL-3.0-or-later)
+- **runit** — PID 1 init system (Gerrit Pape, BSD-3-Clause), ported in `tools/build_runit.sh`
 - **southparkclips37492 on discord** for drawing me an logo!!
 
 ## Building

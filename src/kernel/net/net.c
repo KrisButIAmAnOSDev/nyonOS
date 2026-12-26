@@ -278,48 +278,113 @@ void net_ping_gateway(void) {
     net_send_icmp(ip4_addr_get_u32(gw), icmp, sizeof icmp);
 }
 
+#define DNS_SLOTS 16
+
 struct dns_result {
     ip_addr_t addr;
+    bool used;
     bool done;
     bool failed;
+    bool abandoned;
 };
+
+static struct dns_result dns_slots[DNS_SLOTS];
+static spinlock_t dns_lock = SPINLOCK_INIT;
 
 static void net_dns_cb(const char *name, const ip_addr_t *ipaddr, void *arg) {
     (void)name;
     struct dns_result *r = (struct dns_result *)arg;
-    if (ipaddr) r->addr = *ipaddr;
-    r->failed = ipaddr == NULL;
-    r->done = true;
+    uint64_t flags;
+    spin_lock_irqsave(&dns_lock, &flags);
+    if (r->abandoned) {
+        r->used = false;
+    } else {
+        if (ipaddr) r->addr = *ipaddr;
+        r->failed = ipaddr == NULL;
+        r->done = true;
+    }
+    spin_unlock_irqrestore(&dns_lock, flags);
     task_wake_chan(&dns_chan);
+}
+
+static struct dns_result *dns_slot_alloc(void) {
+    uint64_t flags;
+    spin_lock_irqsave(&dns_lock, &flags);
+    struct dns_result *slot = NULL;
+    for (uint32_t i = 0; i < DNS_SLOTS; i++) {
+        if (!dns_slots[i].used) {
+            slot = &dns_slots[i];
+            memset(slot, 0, sizeof *slot);
+            slot->used = true;
+            break;
+        }
+    }
+    spin_unlock_irqrestore(&dns_lock, flags);
+    return slot;
+}
+
+static void dns_slot_finish(struct dns_result *r, bool *ok, ip_addr_t *addr) {
+    uint64_t flags;
+    spin_lock_irqsave(&dns_lock, &flags);
+    if (r->done && !r->failed) {
+        *ok = true;
+        *addr = r->addr;
+        r->used = false;
+    } else if (!r->done) {
+        r->abandoned = true;
+        *ok = false;
+    } else {
+        r->used = false;
+        *ok = false;
+    }
+    spin_unlock_irqrestore(&dns_lock, flags);
 }
 
 int net_resolve(const char *name, uint8_t out[4], uint32_t timeout_ms) {
     if (!name || !out) return ABI_EINVAL;
     if (!lwip_started || !net_route_ready()) return ABI_EAGAIN;
-    struct dns_result r;
-    memset(&r, 0, sizeof r);
+
+    struct dns_result *r = dns_slot_alloc();
+    if (!r) return ABI_EAGAIN;
+
     net_lock_enter();
-    err_t e = dns_gethostbyname(name, &r.addr, net_dns_cb, &r);
+    err_t e = dns_gethostbyname(name, &r->addr, net_dns_cb, r);
     net_lock_leave();
+
     if (e == ERR_OK) {
-        out[0] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 0);
-        out[1] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 1);
-        out[2] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 2);
-        out[3] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 3);
+        uint64_t flags;
+        spin_lock_irqsave(&dns_lock, &flags);
+        ip_addr_t addr = r->addr;
+        r->used = false;
+        spin_unlock_irqrestore(&dns_lock, flags);
+        out[0] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 0);
+        out[1] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 1);
+        out[2] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 2);
+        out[3] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 3);
         return 0;
     }
-    if (e != ERR_INPROGRESS) return ABI_EAGAIN;
+    if (e != ERR_INPROGRESS) {
+        uint64_t flags;
+        spin_lock_irqsave(&dns_lock, &flags);
+        r->used = false;
+        spin_unlock_irqrestore(&dns_lock, flags);
+        return ABI_EAGAIN;
+    }
+
     uint64_t deadline = pit_get_ticks() + pit_ms_to_ticks(timeout_ms);
-    while (!r.done) {
+    while (!__atomic_load_n(&r->done, __ATOMIC_ACQUIRE)) {
         if (pit_get_ticks() >= deadline) break;
         task_wait(&dns_chan, deadline);
     }
-    if (r.done && !r.failed) {
-        out[0] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 0);
-        out[1] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 1);
-        out[2] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 2);
-        out[3] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&r.addr), 3);
-        kprintf(PRINT_SERIAL, "DNS: %s -> %u.%u.%u.%u\n", name, out[0], out[1], out[2], out[3]);
+
+    bool ok = false;
+    ip_addr_t addr;
+    dns_slot_finish(r, &ok, &addr);
+    if (ok) {
+        out[0] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 0);
+        out[1] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 1);
+        out[2] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 2);
+        out[3] = (uint8_t)ip4_addr_get_byte(ip_2_ip4(&addr), 3);
         return 0;
     }
     return ABI_EAGAIN;

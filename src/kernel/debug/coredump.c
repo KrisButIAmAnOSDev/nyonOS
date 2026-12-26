@@ -8,6 +8,7 @@
 #include "arch/x86_64/idt/idt.h"
 #include "kernel/kprintf/kprintf.h"
 #include "kernel/lib/string.h"
+#include "kernel/mm/heap/heap.h"
 #include "abi/abi.h"
 
 #define ELF_ET_CORE 4
@@ -80,10 +81,11 @@ static void put_reg(elf_prstatus *p, struct isr_frame *f) {
 void core_dump(struct task *t, struct isr_frame *frame, int signal) {
     if (!t || !t->vs || !frame) return;
 
-    const char *path = "/test/core";
+    char path[32];
+    snprintf(path, sizeof path, "/test/core.%u", t->pid);
 
     fs_node_t node;
-    int r = fs_create(path, &node, 0644, 0, 0);
+    int r = fs_create(path, &node, 0600, 0, 0);
     if (r == ABI_EEXIST) {
         if (!fs_lookup(path, &node)) return;
         fs_node_truncate(&node);
@@ -207,6 +209,9 @@ void core_dump(struct task *t, struct isr_frame *frame, int signal) {
 
     uint8_t zeropage[PAGE_SIZE];
     memset(zeropage, 0, sizeof zeropage);
+    uint8_t *cbuf = (uint8_t *)kmalloc(64 * 1024);
+    uint32_t cfill = 0;
+    uint32_t cdst = 0;
     for (uint32_t i = 0; i < nregions; i++) {
         uint64_t sz = regions[i].end - regions[i].start;
         uint64_t remain = sz;
@@ -215,16 +220,30 @@ void core_dump(struct task *t, struct isr_frame *frame, int signal) {
         while (remain) {
             uint64_t e = vmm_query_in(t->vs->pml4, va);
             uint32_t chunk = remain < PAGE_SIZE ? (uint32_t)remain : PAGE_SIZE;
+            const uint8_t *src = zeropage;
             if (e & PAGE_PRESENT) {
                 paddr_t phys = e & VMM_PT_ADDR_MASK;
-                fs_node_write(&node, dst, (void *)(vmm_hhdm_offset + phys), chunk);
+                src = (const uint8_t *)(vmm_hhdm_offset + phys);
+            }
+            if (cbuf) {
+                if (!cfill) cdst = dst;
+                memcpy(cbuf + cfill, src, chunk);
+                cfill += chunk;
+                if (cfill == 64 * 1024) {
+                    fs_node_write(&node, cdst, cbuf, cfill);
+                    cfill = 0;
+                }
             } else {
-                fs_node_write(&node, dst, zeropage, chunk);
+                fs_node_write(&node, dst, (void *)src, chunk);
             }
             dst += chunk;
             va += chunk;
             remain -= chunk;
         }
+    }
+    if (cbuf) {
+        if (cfill) fs_node_write(&node, cdst, cbuf, cfill);
+        kfree(cbuf);
     }
 
     fs_sync();

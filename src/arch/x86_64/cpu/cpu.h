@@ -107,6 +107,7 @@ bool cpu_enable_pcid(void);
 void cpu_enable_sse_user(void);
 bool cpu_smap_enabled(void);
 void cpu_flush_pcid(void);
+void cpu_flush_tlb_all(void);
 
 void cpu_bootstrap(void);
 void cpu_set_lapic_base(uint64_t virt);

@@ -80,6 +80,26 @@ static int find_account(const char *name, struct account *out) {
 }
 
 int main(void) {
+    {
+        int tfd = open("/dev/tty", O_RDWR);
+        if (tfd >= 0) {
+            dup2(tfd, 0);
+            dup2(tfd, 1);
+            dup2(tfd, 2);
+            if (tfd > 2) close(tfd);
+        } else {
+            setsid();
+            int cfd = open("/dev/console", O_RDWR);
+            if (cfd >= 0) {
+                ioctl(cfd, TIOCSCTTY, 0);
+                dup2(cfd, 0);
+                dup2(cfd, 1);
+                dup2(cfd, 2);
+                if (cfd > 2) close(cfd);
+            }
+        }
+    }
+
     for (int attempt = 0; attempt < 3; attempt++) {
         char name[64];
         printf("login: ");
@@ -88,13 +108,10 @@ int main(void) {
 
         struct account ac;
         memset(&ac, 0, sizeof ac);
-        if (!find_account(name, &ac)) {
-            printf("Login incorrect\n");
-            continue;
-        }
+        int have = find_account(name, &ac);
 
         char *pass = getpass("Password: ");
-        if (!pass || !ac.pass[0] || strcmp(pass, ac.pass)) {
+        if (!have || !pass || !ac.pass[0] || strcmp(pass, ac.pass)) {
             printf("Login incorrect\n");
             continue;
         }
@@ -144,21 +161,23 @@ int main(void) {
         setenv("USER", ac.name, 1);
         setenv("LOGNAME", ac.name, 1);
         setenv("SHELL", ac.shell, 1);
-        setenv("PATH", "/BIN", 1);
+        setenv("PATH", "/usr/local/sbin:/usr/local/bin:/BIN:/usr/bin", 1);
+        setenv("TMPDIR", "/tmp", 1);
         setenv("TERM", "nyon", 1);
 
         char *argv[2] = { ac.shell, 0 };
-        static char e_home[320], e_user[320], e_log[320], e_shell[320], e_path[320], e_term[320], e_ps1[320];
-        char *envp[8];
+        static char e_home[320], e_user[320], e_log[320], e_shell[320], e_path[320], e_tmp[320], e_term[320], e_ps1[320];
+        char *envp[9];
         snprintf(e_home, sizeof e_home, "HOME=%s", ac.home);
         snprintf(e_user, sizeof e_user, "USER=%s", ac.name);
         snprintf(e_log, sizeof e_log, "LOGNAME=%s", ac.name);
         snprintf(e_shell, sizeof e_shell, "SHELL=%s", ac.shell);
-        snprintf(e_path, sizeof e_path, "PATH=/BIN");
+        snprintf(e_path, sizeof e_path, "PATH=/usr/local/sbin:/usr/local/bin:/BIN:/usr/bin");
+        snprintf(e_tmp, sizeof e_tmp, "TMPDIR=/tmp");
         snprintf(e_term, sizeof e_term, "TERM=nyon");
         snprintf(e_ps1, sizeof e_ps1, "PS1=\\[\\e[1;36m\\]nyon\\[\\e[0m\\] \\e[35m\\w\\e[0m # ");
         envp[0] = e_home; envp[1] = e_user; envp[2] = e_log;
-        envp[3] = e_shell; envp[4] = e_path; envp[5] = e_term; envp[6] = e_ps1; envp[7] = 0;
+        envp[3] = e_shell; envp[4] = e_path; envp[5] = e_tmp; envp[6] = e_term; envp[7] = e_ps1; envp[8] = 0;
 
         execve(ac.shell, argv, envp);
         printf("login: exec %s failed errno=%d\n", ac.shell, errno);

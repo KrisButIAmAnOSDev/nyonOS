@@ -190,7 +190,7 @@ int main(void) {
     if (fd >= 0) close(fd);
 
     fd = open("/proc", O_RDONLY);
-    ck_true(fd < 0);
+    ck_true(fd >= 0);
     if (fd >= 0) close(fd);
 
     res[RES_DONE] = failed ? RES_FAILED : RES_ALLPASS;
