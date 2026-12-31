@@ -12,7 +12,7 @@ super unstable not usable half-baked shitty x86_64 hobby os
 - **VGA framebuffer rendering** with 8x16 font (from `kbd` package, GPL-3.0)
 - **networking (RTL8139)** i hope it works
 - **mlibc ruuning (mlibc port ig?)** its running 
-- **Working tiny c compiler,sdl2,lua and micropython port!** gotta port even more
+- **Working tiny c compiler,sdl2,lua,gcc,tinygl and buttershcod (the gamemaker things) (i use it to run deltarune with ofc 480 fps (frame per sometimes)) and micropython port!** gotta port even more
 - **maybe Working pc speaker,sb16 (cant test) and ac97 dirver**
 - **"bash and (user-provided) busybox "** running
 
